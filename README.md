@@ -1,36 +1,53 @@
 # Qwen4-35B-A3B EXL3 on RDNA4 (vLLM main)
 
 Serve **Qwen4-35B-A3B** on one **AMD Radeon RX 9070 XT (gfx1201, 16 GB)** that also drives a desktop: an
-OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. MTP-3 speculative
-decoding runs at **208 tok/s** offline (190 tok/s through the server at 256k with images), DFlash2 reaches 312
-tok/s on math, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
+OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. With native
+gfx1201 HIP WMMA fusions and a `W4A16-g64` INT4 DFlash2 drafter, served 256k decode averages **257 tok/s**
+(**353–372 tok/s** on math, **302 tok/s** on SQL) at **~74–100 MiB less VRAM** than MTP-3 / INT8 DFlash2;
+MTP-3 averages **246 tok/s** (**12.47 ms/step**) with no extra drafter, and prefill reads a 137k-token prompt at
+**~3,000 tok/s**.
 
 The repository holds a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) with custom gfx1201 kernels on a ROCm
 port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no weights or binaries.
 
 ## Benchmarks
 
-RX 9070 XT 16 GB, measured 2026-12-12: kernel patches `0001`–`0014`, vLLM `7f302bd`, the Unbound checkpoint
-(2.92 bpw), Octave KV cache (`octave_k3v4`). All four profiles serve the full 262,144-token context with attention
-K/V in pinned host RAM and prefix caching.
+RX 9070 XT 16 GB: kernel patches `0001`–`0014` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
+`EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`), vLLM `7f302bd`, the Unbound checkpoint (2.92 bpw), Octave KV
+cache (`octave_k3v4`). All profiles below serve the full 262,144-token context with attention K/V in pinned host
+RAM and prefix caching.
 
-| Profile | Decoding | Images | Decode | Code | 137k prompt | Follow-up | VRAM peak | Desktop headroom |
-|---|---|:---:|---:|---:|---:|---:|---:|---:|
-| **`vision-mtp3-256k-host`** (default) | MTP-3 | yes | **190.5** | 257.4 | 44.9 s | 1.3 s | 14,577 MiB | 1,255 MiB |
-| `vision-dflash2-256k-host` | DFlash2 `N=5` | yes | 188.5 | 278.4 | 42.9 s | 2.7 s | 14,618 MiB | 1,210 MiB |
-| `vision-256k-host` | plain | yes | 120.4 | 121.0 | 43.1 s | 2.0 s | 14,246 MiB | 1,580 MiB |
-| `256k-host` | plain | no | 124.8 | 126.3 | 42.9 s | 2.0 s | 14,207 MiB | 1,620 MiB |
+**Served 256k decode** (measured 2026-12-22 through the HTTP server: 4 greedy 256-token prompts — code, math,
+prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full 137k–256k + vision margin under
+15,900 MiB):
 
-Measured through the HTTP server. Decode is tok/s, the mean of 6 greedy 256-token requests (3 prompts × 2);
-code is the coding prompt alone. 137k prompt is the time to read a 137k-token prompt and answer it (all 5 hidden
-codes recalled in every profile); follow-up is the next turn's answer time with the prompt prefix-cached. VRAM peak
-is the server's measured peak (fdinfo) over the whole run, image and sampled requests included; desktop headroom is
-what the launcher leaves other apps: 15,900 MiB minus its VRAM budget for the profile, which sits above the
-measured peak. A 257k-token prompt on the default profile is answered in 92.7 s (5/5 codes, follow-ups 1.0 s).
+| Profile | Decoding | Avg tok/s | Code / Math / Prose / SQL | Step | 4-prompt `fdinfo` | Budget (headroom) |
+|---|---|---:|---|---:|---:|---:|
+| **`vision-dflash2-n6-256k-host`** *(default w/ DFlash2)* | DFlash2 `N=6` INT4 | **257.1** | 223 / **353** / 150 / **302** | 14.52 ms | 14,170 MiB | 14,605 (**1,295**) |
+| `vision-dflash2-256k-host` | DFlash2 `N=5` INT4 | 247.2 *(259.0 INT8)* | 201 / 339 / 152 / 297 | 13.59 ms | **14,154 MiB** | 14,590 (**1,310**) |
+| `vision-dflash2-n7-256k-host` | DFlash2 `N=7` INT4 | 251.1 | 200 / **372** / 155 / 278 | 14.95 ms | 14,184 MiB | 14,625 (**1,275**) |
+| **`vision-mtp3-256k-host`** *(fallback default)* | MTP-3 | **246.2** | **248** / 284 / **185** / 268 | **12.47 ms** | 14,244 MiB | 14,645 (**1,255**) |
+
+Before the native HIP HC + MoE router + `W4A16-g64` kernels, the same 4-prompt suite ran at **230.4 tok/s**
+(`13.05 ms/step`, `14,230 MiB`) on `vision-mtp3-256k-host` and **241.6 tok/s** (`14.63 ms/step`, `14,252 MiB`) on
+`vision-dflash2-256k-host` (`+6.9%` on MTP-3, `-0.97` to `-1.04 ms/step` and `-100 MiB` VRAM on DFlash2). Passing
+`EXL3_DFLASH_INT4=0` runs DFlash2 `N=5` in INT8 (`259.0 tok/s` avg, `250` code / `338` math, `14,254 MiB`).
+
+**Long-context prefill & needle recall** (measured 2026-12-12, 137k-token needle prompt + prefix-cached follow-up
++ 640×480 image + sampled requests, 5/5 hidden codes recalled in every profile):
+
+| Profile | Decoding | Images | 137k prompt | Follow-up | Long-run `fdinfo` peak | Desktop headroom |
+|---|---|:---:|---:|---:|---:|---:|
+| `vision-mtp3-256k-host` | MTP-3 | yes | 44.9 s | 1.3 s | 14,577 MiB | 1,255 MiB |
+| `vision-dflash2-256k-host` *(INT8 baseline)* | DFlash2 `N=5` | yes | 42.9 s | 2.7 s | 14,618 MiB *(~14,518 INT4)* | 1,310 MiB *(INT4)* |
+| `vision-256k-host` | plain (120.4 tok/s) | yes | 43.1 s | 2.0 s | 14,246 MiB | 1,580 MiB |
+| `256k-host` | plain (124.8 tok/s) | no | 42.9 s | 2.0 s | 14,207 MiB | 1,620 MiB |
+
+A 257k-token prompt on `vision-mtp3-256k-host` is answered in 92.7 s (5/5 codes, follow-ups 1.0 s).
 
 **Prefill:** ~3,000–3,200 tok/s on the 137k-token prompt above (136,955 tokens in 43–45 s, answer included),
 2,780 tok/s at 257k, and 4,430 tok/s on a 7k-token prompt offline, twice the speed before kernel patch `0014`.
-Prompts are read in 1,024-token chunks.
+Prompts are read in 1,024-token chunks, with overlapped multi-chunk PLE prefetch (`EXL3_PLE_LOOKAHEAD=1`).
 
 **Offline decode**, without the HTTP server (8k context, 6 greedy prompts × 512 tokens, better of two rounds):
 plain 136.9 tok/s, MTP-3 208.0 tok/s (271 on code, 278 on math), DFlash2 `N=5` 182.1 tok/s (253 on code, 312 on

@@ -90,29 +90,38 @@ is installed editable) and `EXL3_EXT_DIR` (default `~/models/exl3ext-main`), kee
 container at start and forwards every `EXL3_*` environment variable. `tests/xcheck_ext.py` compares two extension
 builds bit for bit.
 
-## Qwen4-35B-A3B on vLLM main (measured 2026-12-08/09)
+## Qwen4-35B-A3B on vLLM main (updated 2026-12-22)
 
 Profiles, flags and measurements are in `../serve-qwen4.sh`, [`docs/BANDWIDTH_OPTIMIZATION_PLAN.md`](../docs/BANDWIDTH_OPTIMIZATION_PLAN.md), and [`docs/QWEN4.md`](../docs/QWEN4.md#16-gb-profiles).
 Common flags: `--max-num-seqs 1 --max-num-batched-tokens 1024 --tokenizer-mode hf
 --reasoning-parser qwen4 --enable-auto-tool-choice --tool-call-parser qwen4`, with `VLLM_USE_BREAKABLE_CUDAGRAPH=1`,
 `EXL3_EXPANDABLE_SEGMENTS=0`, `EXL3_HC_EXL3=0`, `HSA_SCRATCH_SINGLE_LIMIT=33554432`, `HIPBLASLT_WORKSPACE_SIZE=4096`
-(torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76) and `EXL3_QSA_LOGITS_MIB=32`. All `*-host` profiles enable prefix caching and `"indexer_kv_dtype":"fp8"`; non-host profiles pass `--no-enable-prefix-caching`. Text profiles add `--language-model-only` and `EXL3_TEXT_ONLY=1`.
-"Peak" is the launcher's VRAM budget on the Unbound checkpoint (2.92 bpw; measured process `fdinfo` in brackets, 2026-12-12 with GDN spec replay, over standard requests, an image, sampled requests and a 137k needle); desktop headroom is `15,900 MiB − peak`. GPU-only profiles were measured on the stock checkpoint before 2026-12-12 and are listed at that peak + 473 MiB; the stock checkpoint peaks ~470 MiB lower in every profile.
+(torch's hipBLASLt workspace per GEMM stream: 4 MiB instead of 76), `EXL3_QSA_LOGITS_MIB=32`, and the native HIP
+decode / W4A16-g64 DFlash2 / PLE lookahead defaults (`EXL3_HC_FUSED_DU=1`, `EXL3_MOE_ROUTER_FUSE=1`,
+`EXL3_DFLASH_INT4=1`, `EXL3_PLE_LOOKAHEAD=1`). All `*-host` profiles enable prefix caching and
+`"indexer_kv_dtype":"fp8"`; non-host profiles pass `--no-enable-prefix-caching`. Text profiles add
+`--language-model-only` and `EXL3_TEXT_ONLY=1`.
+"Peak" is the launcher's VRAM budget on the Unbound checkpoint (2.92 bpw; measured process `fdinfo` in brackets;
+4-prompt decode suite measured 2026-12-22 for the top four speculative profiles, 137k needle + image peaks from
+2026-12-12); desktop headroom is `15,900 MiB − peak`. GPU-only profiles were measured on the stock checkpoint before
+2026-12-12 and are listed at that peak + 473 MiB; the stock checkpoint peaks ~470 MiB lower in every profile.
 
 | profile | KV flags | spec / mode flags | peak (fdinfo) | decode |
 |---|---|---|---:|---|
-| `vision-mtp3-256k-host` (default) | `octave_k3v4`, `262144`, `463470592` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,645 MiB (**14,577**) | **190.5 tok/s** served (**257 code**), 208.0 offline |
-| `vision-mtp2-256k-host` | `octave_k3v4`, `262144`, `436731904` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,610 MiB (**14,520** at 28 MiB less KV) | **190.5 tok/s** served (233 code) |
-| `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `450101248` (`fp8` idx) | DFlash2 `N=5` INT8, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,690 MiB (**14,618**) | **188.5 tok/s** served (**278 code**), 182.1 offline |
-| `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `405536768` (`fp8` idx) | as above at 128k | 14,560 MiB (**14,495**) | **195.2 tok/s** served (287 code) |
+| `vision-dflash2-n6-256k-host` *(default w/ DFlash2)* | `octave_k3v4`, `262144`, `463470592` (`fp8` idx) | DFlash2 `N=6` INT4, `[1,7]`, HiSparse 2 GiB host + PC, `device_buffer_size` 15232 (L2 resolver), streamed vision | 14,605 MiB (**14,170** 4-prompt) | **257.1 tok/s** served (**353 math / 302 SQL**, 14.52 ms/step) |
+| `vision-dflash2-256k-host` | `octave_k3v4`, `262144`, `450101248` (`fp8` idx) | DFlash2 `N=5` INT4, `[1,6]`, HiSparse 2 GiB host + PC, `device_buffer_size` 13056 (L2 resolver), streamed vision | 14,590 MiB (**14,154** 4-prompt) | **247.2 tok/s** INT4 / **259.0** INT8 (13.59 ms/step) |
+| `vision-dflash2-n7-256k-host` | `octave_k3v4`, `262144`, `476839936` (`fp8` idx) | DFlash2 `N=7` INT4, `[1,8]`, HiSparse 2 GiB host + PC, `device_buffer_size` 17408 (L2 resolver), streamed vision | 14,625 MiB (**14,184** 4-prompt) | **251.1 tok/s** served (**372 math**, 14.95 ms/step) |
+| `vision-mtp3-256k-host` *(fallback default)* | `octave_k3v4`, `262144`, `463470592` (`fp8` idx) | MTP-3, `[1,4]`, HiSparse 2 GiB host + PC, `device_buffer_size` 10880 (L2 resolver), streamed vision | 14,645 MiB (**14,244** 4-prompt / 14,577 137k) | **246.2 tok/s** served (**248 code / 284 math**, **12.47 ms/step**) |
+| `vision-mtp2-256k-host` | `octave_k3v4`, `262144`, `436731904` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,610 MiB (**14,520** at 28 MiB less KV) | **190.5 tok/s** served (233 code, pre-Wave 2) |
+| `vision-dflash2-128k-host` | `octave_k3v4`, `131072`, `405536768` (`fp8` idx) | DFlash2 `N=5` INT4 at 128k | 14,460 MiB (~14,395 120k) | **195.2+ tok/s** served (287+ code) |
 | `vision-mtp2-128k-host` | `octave_k3v4`, `131072`, `369885184` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528, streamed vision | 14,440 MiB (**14,345** at 28 MiB less KV) | **190.4 tok/s** served (232 code) |
 | `mtp2-128k-host` | `octave_k3v4`, `131072`, `369885184` (`fp8` idx) | MTP-2, `[1,3]`, HiSparse 2 GiB host + PC, `device_buffer_size` 6528 | 14,375 MiB (**14,281** at 28 MiB less KV) | **192.3 tok/s** served (242 code) |
 | `256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | `--enable-prefix-caching`, HiSparse 2 GiB host, `[1]` | 14,280 MiB (**14,207**) | **124.8 tok/s** served, 136.9 offline |
 | `vision-256k-host` | `octave_k3v4`, `262144`, `566231040` (`fp8` idx) | as `256k-host`, streamed vision | 14,320 MiB (**14,246**) | **120.4 tok/s** served |
 | `mtp3-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-3, `[1,4]` | 15,334 MiB | **208.7 tok/s** offline (stock) (255 code / 269 math) |
 | `mtp2-64k` | `octave_k3v4`, `65536`, `629145600` | MTP-2, `[1,3]` | 15,333 MiB | **208.1 tok/s** offline (stock) (239 code / 245 math) |
-| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT8, `[1,6]` | 15,118 MiB | **198.7 tok/s** offline (stock) (**276 code / 298 math**) |
-| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT8, `[1,8]` | 15,330 MiB | **174.1 tok/s** offline (stock) (260 code / 288 math) |
+| `dflash2-16k` | `octave_k3v4`, `16384`, `680000000` | DFlash2 `N=5` INT4, `[1,6]` | 15,018 MiB | **198.7+ tok/s** offline (stock) (**276 code / 298 math**) |
+| `dflash2-n7-16k` | `octave_k3v4`, `16384`, `870000000` | DFlash2 `N=7` INT4, `[1,8]` | 15,230 MiB | **174.1+ tok/s** offline (stock) (260 code / 288 math) |
 | `mtp4-32k` | `octave_k3v4`, `32768`, `680000000` | MTP-4, `[1,5]` | 15,421 MiB | **199.8 tok/s** offline (stock) (246 code / 256 math) |
 | `64k` | `octave_k3v4`, `65536`, `503316480` | plain GPU-only, `[1]` | ~14,743 MiB | **137.6 tok/s** offline (stock) |
 | `fp8-48k` | `fp8`, `49152`, `704643072` | plain GPU-only, `[1]` | ~14,858 MiB | 8-bit KV alternative |
@@ -122,7 +131,7 @@ bytes of LDS per block (`rows` = decode query length, `ring` = `hisparse_config.
 RDNA4 caps Qwen4 at MTP-2 (`ring <= 6,153`). `exl3rocm/hisparse_resolver.py` (`EXL3_HISPARSE_L2_RESOLVER=1`) replaces
 it with `csrc/hisparse_resolver/resolver.hip`, moving `hash_keys`, `hash_vals`, and `lru_out` to `< 0.5 MiB` L2-hot
 global scratch (LDS drops to 2.3–4.9 KiB) and unlocking `vision-mtp3-256k-host` (`ring=10,880`) and
-`vision-dflash2-256k-host` / `vision-dflash2-128k-host` (`ring=13,056`).
+`vision-dflash2-*-host` (`N=5..7`, `ring=13,056..17,408`).
 
 `serve-qwen4.sh --list` shows every profile, including `mtp1-64k`, `mtp1-128k-host`, `128k`, `160k`, `2x64k-host`, and `vision-*`.
 
