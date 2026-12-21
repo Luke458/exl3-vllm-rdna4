@@ -2,13 +2,16 @@
 # Serve Qwen4-35B-A3B (EXL3, Mia-AiLab 16 GB quant rev 550992c5 + Qwen's 2026-12-07 MTP head, see README step 2)
 # with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
-#   ./serve-qwen4.sh                  = vision-mtp3-256k-host: 256k context, images, MTP-3 (230-251 tok/s code,
-#                                       L2-scratch HiSparse resolver), attention K/V in 2 GiB of pinned host RAM
-#                                       (vLLM HiSparse + FP8 indexer), prefix caching, streamed GPU vision [default]
-#   ./serve-qwen4.sh vision-mtp2-256k-host   256k + images + MTP-2 (~181 tok/s served, +85 MiB extra desktop headroom)
-#   ./serve-qwen4.sh vision-dflash2-256k-host 256k + images + DFlash2 N=5 INT8 (uses L2-scratch HiSparse resolver)
-#   ./serve-qwen4.sh vision-dflash2-128k-host 128k + images + DFlash2 N=5 INT8 (extra desktop VRAM headroom)
-#   ./serve-qwen4.sh vision-mtp2-128k-host   the same at 128k context (~114 MiB lower fdinfo peak)
+#   ./serve-qwen4.sh                  = vision-dflash2-n6-256k-host when DFLASH_DIR is present (256k, images,
+#                                       W4A16-g64 INT4 DFlash2 N=6: 257 tok/s avg / 353 math / 302 SQL, -74 MiB
+#                                       lower VRAM than MTP-3), else vision-mtp3-256k-host (246 tok/s, 12.47 ms/step)
+#   ./serve-qwen4.sh vision-dflash2-n6-256k-host  256k + images + DFlash2 N=6 W4A16-g64 INT4 (best speed + VRAM)
+#   ./serve-qwen4.sh vision-dflash2-256k-host     256k + images + DFlash2 N=5 W4A16-g64 INT4 (lowest spec VRAM)
+#   ./serve-qwen4.sh vision-dflash2-n7-256k-host  256k + images + DFlash2 N=7 W4A16-g64 INT4 (372 tok/s math)
+#   ./serve-qwen4.sh vision-mtp3-256k-host        256k + images + MTP-3 (no extra drafter, lowest step latency)
+#   ./serve-qwen4.sh vision-mtp2-256k-host        256k + images + MTP-2 (+85 MiB extra desktop headroom)
+#   ./serve-qwen4.sh vision-dflash2-128k-host     128k + images + DFlash2 N=5 W4A16-g64 INT4 (extra headroom)
+#   ./serve-qwen4.sh vision-mtp2-128k-host        the same at 128k context (~114 MiB lower fdinfo peak)
 #   ./serve-qwen4.sh 256k-host        256k context, text, no MTP, K/V in host RAM (~106 tok/s served, more headroom)
 #   ./serve-qwen4.sh mtp3-64k         64k context, MTP-3 (~209 tok/s overall, 255 code / 269 math)    [fastest all-round]
 #   ./serve-qwen4.sh mtp2-64k         64k context, MTP-2 (~208 tok/s overall, lowest step latency 11.2 ms)
@@ -50,16 +53,16 @@ HERE=$(dirname "$(realpath "$0")")
 #
 # mode: text              = --language-model-only, EXL3_TEXT_ONLY=1, CUDA graphs for batch size 1
 #       mtp1 / mtp2 / mtp3 / mtp4 = text + MTP with 1..4 draft tokens (graphs captured for [1, 1+N])
-#       dflash5 / dflash7 = text + DFlash2 drafter (W8A16 G128 INT8 + draft-vocab top-k + zero-clone taps)
+#       dflash5 / dflash7 = text + DFlash2 drafter (W4A16-g64 INT4 + draft-vocab top-k + zero-clone taps)
 #       vision            = vision tower loaded on GPU (EXL3_TEXT_ONLY=0, images capped at 1 MP)
 #       visioncpu         = vision tower on CPU in fp32 (EXL3_VISION_CPU=1)
 #       hostN             = text + QSA main K/V in N GiB pinned host RAM (vLLM HiSparse) + prefix caching
 #       mtp1hostN / mtp2hostN / mtp3hostN = MTP-1..3 + HiSparse hostN + prefix caching (exl3rocm's L2-scratch
-#                           residency resolver lifts RDNA4's 64 KiB LDS cap so MTP-3 and DFlash2 N=5 work at 256k)
+#                           residency resolver lifts RDNA4's 64 KiB LDS cap so MTP-3 and DFlash2 N=5..7 work at 256k)
 #       duohostN          = hostN with two sequences at once (--max-num-seqs 2), graphs for [1, 2]
 #       visionstreamhostN = hostN with vision tower streamed from pinned host RAM (EXL3_VISION_STREAM=1)
 #       visionmtp2hostN / visionmtp3hostN = visionstreamhostN + MTP-2 / MTP-3 (graphs for [1, 3] / [1, 4])
-#       visiondflash5hostN = visionstreamhostN + DFlash2 N=5 INT8 (graphs for [1, 6])
+#       visiondflash{5,6,7}hostN = visionstreamhostN + DFlash2 N=5/6/7 W4A16-g64 INT4 (graphs for [1, 6/7/8])
 #
 # "server peak" is the launcher's VRAM budget for the profile on the Unbound checkpoint (2.92 bpw): the server's
 # measured peak (fdinfo) plus ~60 MiB the driver holds outside it. Host profiles measured 2026-12-12 (patches
@@ -81,17 +84,19 @@ HERE=$(dirname "$(realpath "$0")")
 # keeps one recurrent-state block per GDN layer instead of 1 + drafts; with it off they cannot hold the full context.
 # The headroom check allows the desktop 15,900 MiB minus the peak (card total 16,304 MiB).
 PROFILES=(
-  "vision-mtp3-256k-host    | 262144 |  463470592 | 14645 | octave_k3v4 | 0 | visionmtp3host2"
-  "vision-mtp2-256k-host    | 262144 |  436731904 | 14610 | octave_k3v4 | 0 | visionmtp2host2"
-  "vision-dflash2-256k-host | 262144 |  450101248 | 14690 | octave_k3v4 | 0 | visiondflash5host2"
-  "vision-dflash2-128k-host | 131072 |  405536768 | 14560 | octave_k3v4 | 0 | visiondflash5host2"
-  "vision-mtp2-128k-host    | 131072 |  369885184 | 14440 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-dflash2-n6-256k-host | 262144 |  463470592 | 14605 | octave_k3v4 | 0 | visiondflash6host2"
+  "vision-dflash2-256k-host    | 262144 |  450101248 | 14590 | octave_k3v4 | 0 | visiondflash5host2"
+  "vision-dflash2-n7-256k-host | 262144 |  476839936 | 14625 | octave_k3v4 | 0 | visiondflash7host2"
+  "vision-mtp3-256k-host       | 262144 |  463470592 | 14645 | octave_k3v4 | 0 | visionmtp3host2"
+  "vision-mtp2-256k-host       | 262144 |  436731904 | 14610 | octave_k3v4 | 0 | visionmtp2host2"
+  "vision-dflash2-128k-host    | 131072 |  405536768 | 14460 | octave_k3v4 | 0 | visiondflash5host2"
+  "vision-mtp2-128k-host       | 131072 |  369885184 | 14440 | octave_k3v4 | 0 | visionmtp2host2"
   "256k-host        | 262144 |  566231040 | 14280 | octave_k3v4 | 0 | host2"
   "mtp3-64k         |  65536 |  629145600 | 15334 | octave_k3v4 | 0 | mtp3"
   "mtp2-64k         |  65536 |  629145600 | 15333 | octave_k3v4 | 0 | mtp2"
   "mtp2-128k-host   | 131072 |  369885184 | 14375 | octave_k3v4 | 0 | mtp2host2"
-  "dflash2-16k      |  16384 |  680000000 | 15118 | octave_k3v4 | 0 | dflash5"
-  "dflash2-n7-16k   |  16384 |  870000000 | 15330 | octave_k3v4 | 0 | dflash7"
+  "dflash2-16k      |  16384 |  680000000 | 15018 | octave_k3v4 | 0 | dflash5"
+  "dflash2-n7-16k   |  16384 |  870000000 | 15230 | octave_k3v4 | 0 | dflash7"
   "mtp4-32k         |  32768 |  680000000 | 15421 | octave_k3v4 | 0 | mtp4"
   "mtp1-64k         |  65536 |  629145600 | 15178 | octave_k3v4 | 0 | mtp1"
   "mtp1-128k-host   | 131072 |  392167424 | 14420 | octave_k3v4 | 0 | mtp1host2"
@@ -105,9 +110,16 @@ PROFILES=(
   "vision-128k      | 131072 |  943718400 | 15303 | octave_k3v4 | 0 | visioncpu"
   "fp8-48k          |  49152 |  704643072 | 14858 | fp8         | 0 | text"
 )
-# Full 256k + vision + MTP-3 + prefix caching peaks at 14,577 MiB (fdinfo) on Unbound, leaving ~1,255 MiB for the
-# desktop.
-DEFAULT_PROFILE=${DEFAULT_PROFILE:-vision-mtp3-256k-host}
+# Default to vision-dflash2-n6-256k-host when the DFlash2 drafter is present (W4A16-g64 INT4: -74 MiB lower
+# VRAM than MTP-3 and 257 tok/s avg across 256k + vision), falling back cleanly to vision-mtp3-256k-host.
+DFLASH_DIR=${DFLASH_DIR:-$HOME/models/qwen4-35b-a3b-dflash2}
+if [ -z "${DEFAULT_PROFILE:-}" ]; then
+  if [ -f "$DFLASH_DIR/config.json" ]; then
+    DEFAULT_PROFILE=vision-dflash2-n6-256k-host
+  else
+    DEFAULT_PROFILE=vision-mtp3-256k-host
+  fi
+fi
 VRAM_LIMIT_MIB=15900
 CAPTURE_1='{"cudagraph_capture_sizes":[1]}'
 CAPTURE_12='{"cudagraph_capture_sizes":[1,2]}'
@@ -115,6 +127,7 @@ CAPTURE_13='{"cudagraph_capture_sizes":[1,3]}'
 CAPTURE_14='{"cudagraph_capture_sizes":[1,4]}'
 CAPTURE_15='{"cudagraph_capture_sizes":[1,5]}'
 CAPTURE_16='{"cudagraph_capture_sizes":[1,6]}'
+CAPTURE_17='{"cudagraph_capture_sizes":[1,7]}'
 CAPTURE_18='{"cudagraph_capture_sizes":[1,8]}'
 MTP_1='{"method":"mtp","num_speculative_tokens":1}'
 MTP_2='{"method":"mtp","num_speculative_tokens":2}'
@@ -123,15 +136,16 @@ MTP_4='{"method":"mtp","num_speculative_tokens":4}'
 # HiSparse residency resolver: stock vLLM puts the union hash table + compacted LRU in LDS, which on 64 KiB
 # RDNA4 caps Qwen4 at 3 query rows (MTP-2, ring <= 6,153) and blocks MTP-3 / DFlash2. exl3rocm's L2-scratch
 # resolver (hisparse_resolver.py, EXL3_HISPARSE_L2_RESOLVER=1) moves those arrays to < 0.5 MiB L2-hot global
-# scratch (LDS drops to 2.3-4.9 KiB), unlocking MTP-3 (10,880 rows) and DFlash2 N=5 (13,056 rows) at 256k.
+# scratch (LDS drops to 2.3-4.9 KiB), unlocking MTP-3 (10,880 rows) and DFlash2 N=5..7 (13,056..17,408 rows).
 # indexer_kv_dtype="fp8" packs 2x compressed indexer pages per unified HMA block (4,352 tokens/block vs 2,176),
 # freeing ~64 MiB at 128k / ~128 MiB at 256k at +0.0005 long-context KL and 5/5 258k needle recall.
 HISPARSE_FP8='{"indexer_kv_dtype":"fp8"}'
-# Aligned to the 2,176-token HMA block size (0 wasted padding rows): 3x / 5x / 6x blocks.
+# Aligned to the 2,176-token HMA block size (0 wasted padding rows): 3x / 5x / 6x / 7x / 8x blocks.
 HISPARSE_MTP2='{"hisparse_config":{"device_buffer_size":6528},"indexer_kv_dtype":"fp8"}'
 HISPARSE_MTP3='{"hisparse_config":{"device_buffer_size":10880},"indexer_kv_dtype":"fp8"}'
 HISPARSE_DFLASH5='{"hisparse_config":{"device_buffer_size":13056},"indexer_kv_dtype":"fp8"}'
-DFLASH_DIR=${DFLASH_DIR:-$HOME/models/qwen4-35b-a3b-dflash2}
+HISPARSE_DFLASH6='{"hisparse_config":{"device_buffer_size":15232},"indexer_kv_dtype":"fp8"}'
+HISPARSE_DFLASH7='{"hisparse_config":{"device_buffer_size":17408},"indexer_kv_dtype":"fp8"}'
 # Common to every profile (measured working set, experiments/0030-vllm-main):
 #   one sequence; 1,024-token prefill chunks; no prefix caching except in the host modes (PREFIX_ARGS).
 #   --tokenizer-mode hf: vLLM's default qwen4 tokenizer mode rejects chat requests ("requires native chat
@@ -153,18 +167,26 @@ export HSA_SCRATCH_SINGLE_LIMIT=${HSA_SCRATCH_SINGLE_LIMIT:-33554432}
 export HIPBLASLT_WORKSPACE_SIZE=${HIPBLASLT_WORKSPACE_SIZE:-4096}
 # QSA prefill scoring logits buffer (vLLM chunks rows to fit it): 32 MiB instead of 128, prefill speed unchanged
 export EXL3_QSA_LOGITS_MIB=${EXL3_QSA_LOGITS_MIB:-32}
+# Native gfx1201 HIP decode kernels & W4A16-g64 DFlash2 drafter (all default on; set =0 to opt out)
+export EXL3_HC_UP_HIP=${EXL3_HC_UP_HIP:-1}
+export EXL3_HC_FUSED_DU=${EXL3_HC_FUSED_DU:-1}
+export EXL3_MOE_ROUTER_FUSE=${EXL3_MOE_ROUTER_FUSE:-1}
+export EXL3_DFLASH_INT4=${EXL3_DFLASH_INT4:-1}
+export EXL3_DFLASH_INT4_KEEP_FC=${EXL3_DFLASH_INT4_KEEP_FC:-1}
+export EXL3_PLE_LOOKAHEAD=${EXL3_PLE_LOOKAHEAD:-1}
+export EXL3_PLE_INT8=${EXL3_PLE_INT8:-auto}
 SERVED_NAME=qwen4-35b-a3b
 # ------------------------------------------------------------------------------------------------------------
 
 trim() { local s=$1; s=${s#"${s%%[![:space:]]*}"}; echo "${s%"${s##*[![:space:]]}"}"; }
 list_profiles() {
-  printf '%-25s %8s %12s %12s %9s %10s  %-18s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
+  printf '%-28s %8s %12s %12s %9s %10s  %-19s %s\n' profile context "KV dtype" "KV pool MiB" "peak MiB" \
     "desktop" mode EXL3_HC_EXL3
   local line name ctx kv peak dtype hc mode
   for line in "${PROFILES[@]}"; do
     IFS='|' read -r name ctx kv peak dtype hc mode <<< "$line"
     peak=$(trim "$peak")
-    printf '%-25s %8s %12s %12s %9s %10s  %-18s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
+    printf '%-28s %8s %12s %12s %9s %10s  %-19s %s\n' "$(trim "$name")" "$(trim "$ctx")" "$(trim "$dtype")" \
       "$(( $(trim "$kv") / 1048576 ))" "$peak" "<=$(( VRAM_LIMIT_MIB - peak ))" "$(trim "$mode")" "$(trim "$hc")"
   done
   echo "desktop: VRAM other apps may use (MiB) while the server is at its peak, keeping the card under ${VRAM_LIMIT_MIB} MiB"
@@ -202,7 +224,7 @@ case "$MODE" in
     MODE_ARGS=(--language-model-only --speculative-config "$DFLASH_CFG" --compilation-config "$CAP_CFG") ;;
   vision) export EXL3_TEXT_ONLY=0; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
   visioncpu) export EXL3_TEXT_ONLY=0 EXL3_VISION_CPU=1; MODE_ARGS=(--compilation-config "$CAPTURE_1") ;;
-  host[0-9]*|mtp1host[0-9]*|mtp2host[0-9]*|mtp3host[0-9]*|duohost[0-9]*|visioncpuhost[0-9]*|visionstreamhost[0-9]*|visionmtp2host[0-9]*|visionmtp3host[0-9]*|visiondflash5host[0-9]*)  # QSA main K/V in a pinned host pool of N GiB (HiSparse)
+  host[0-9]*|mtp1host[0-9]*|mtp2host[0-9]*|mtp3host[0-9]*|duohost[0-9]*|visioncpuhost[0-9]*|visionstreamhost[0-9]*|visionmtp2host[0-9]*|visionmtp3host[0-9]*|visiondflash[567]host[0-9]*)  # QSA main K/V in a pinned host pool of N GiB (HiSparse)
     HOST_GIB=${MODE##*host}
     case "$MODE" in
       mtp1*) export EXL3_TEXT_ONLY=1
@@ -226,6 +248,14 @@ case "$MODE" in
       visiondflash5*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1
         DFLASH_CFG="{\"method\":\"dflash\",\"model\":\"$DFLASH_DIR\",\"num_speculative_tokens\":5,\"kv_cache_dtype\":\"auto\"}"
         SPEC_ARGS=(--speculative-config "$DFLASH_CFG" --compilation-config "$CAPTURE_16" --attention-config "$HISPARSE_DFLASH5")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      visiondflash6*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1
+        DFLASH_CFG="{\"method\":\"dflash\",\"model\":\"$DFLASH_DIR\",\"num_speculative_tokens\":6,\"kv_cache_dtype\":\"auto\"}"
+        SPEC_ARGS=(--speculative-config "$DFLASH_CFG" --compilation-config "$CAPTURE_17" --attention-config "$HISPARSE_DFLASH6")
+        PREFIX_ARGS=(--enable-prefix-caching) ;;
+      visiondflash7*) export EXL3_TEXT_ONLY=0 EXL3_VISION_STREAM=1
+        DFLASH_CFG="{\"method\":\"dflash\",\"model\":\"$DFLASH_DIR\",\"num_speculative_tokens\":7,\"kv_cache_dtype\":\"auto\"}"
+        SPEC_ARGS=(--speculative-config "$DFLASH_CFG" --compilation-config "$CAPTURE_18" --attention-config "$HISPARSE_DFLASH7")
         PREFIX_ARGS=(--enable-prefix-caching) ;;
       duo*) export EXL3_TEXT_ONLY=1
         SPEC_ARGS=(--language-model-only --max-num-seqs 2 --compilation-config "$CAPTURE_12"

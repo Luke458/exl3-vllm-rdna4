@@ -24,7 +24,9 @@ scaling, one GPU, no EPLB or sequence parallelism. Anything else, and larger bat
 
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 
 import torch
 
@@ -35,8 +37,113 @@ logger = init_logger("vllm.exl3rocm")
 ENV = "EXL3_MOE_DECODE"
 SHARED_ENV = "EXL3_MOE_SHARED_FUSED"
 DEDUP_SHARED_ENV = "EXL3_MOE_DEDUP_SHARED"
+ROUTER_FUSE_ENV = "EXL3_MOE_ROUTER_FUSE"
+ROUTER_FUSE = os.environ.get(ROUTER_FUSE_ENV, "1") != "0"
 
 _sf_buffers: dict = {}
+_router_scratch: dict = {}
+_ROUTER_HIP_LOADED: dict[str, bool] = {}
+_ROUTER_HIP_SRC = Path(__file__).resolve().parent / "csrc" / "moe_router" / "moe_router.hip"
+
+
+def _router_build_dir() -> Path:
+    h = hashlib.sha256()
+    h.update(_ROUTER_HIP_SRC.read_bytes())
+    h.update(torch.__version__.encode())
+    root = Path(
+        os.environ.get(
+            "EXL3_MOE_ROUTER_HIP_BUILD",
+            Path.home() / ".cache" / "exl3rocm" / "moe_router",
+        )
+    )
+    return root / h.hexdigest()[:16]
+
+
+def load_hip_router(verbose: bool = False) -> bool:
+    """JIT-build (once per torch version) and load `torch.ops.exl3_moe_router.{fused_route,fused_route_dedup}`."""
+    if "ok" in _ROUTER_HIP_LOADED:
+        return _ROUTER_HIP_LOADED["ok"]
+    _ROUTER_HIP_LOADED["ok"] = False
+    if not torch.version.hip or not _ROUTER_HIP_SRC.is_file():
+        return False
+    try:
+        out = _router_build_dir()
+        lib = out / "exl3_moe_router.so"
+        if not lib.exists():
+            from torch.utils import cpp_extension
+
+            src_dir = out / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            src_dst = src_dir / "moe_router.hip"
+            src_text = _ROUTER_HIP_SRC.read_text()
+            if not src_dst.exists() or src_dst.read_text() != src_text:
+                src_dst.write_text(src_text)
+            arch = os.environ.get("PYTORCH_ROCM_ARCH", "gfx1201")
+            cpp_extension.load(
+                name="exl3_moe_router",
+                sources=[str(src_dst)],
+                extra_cflags=["-O3", "-std=c++20"],
+                extra_cuda_cflags=[
+                    "-O3",
+                    "-std=c++20",
+                    f"--offload-arch={arch}",
+                    "-fno-gpu-rdc",
+                ],
+                build_directory=str(out),
+                with_cuda=True,
+                is_python_module=False,
+                is_standalone=False,
+                keep_intermediates=False,
+                verbose=verbose,
+            )
+            if not lib.exists():
+                raise RuntimeError(f"moe_router: build produced no {lib}")
+        else:
+            torch.ops.load_library(str(lib))
+        _ROUTER_HIP_LOADED["ok"] = (
+            hasattr(torch.ops.exl3_moe_router, "fused_route")
+            and hasattr(torch.ops.exl3_moe_router, "fused_route_dedup")
+        )
+        if _ROUTER_HIP_LOADED["ok"]:
+            logger.info_once(
+                "exl3rocm: %s=1: native gfx1201 HIP fused MoE router+softmax+top8+dedup kernel loaded",
+                ROUTER_FUSE_ENV,
+            )
+    except Exception as e:
+        logger.warning("exl3rocm: native HIP moe_router failed to load (%s); falling back to gate+Triton", e)
+        _ROUTER_HIP_LOADED["ok"] = False
+    return _ROUTER_HIP_LOADED["ok"]
+
+
+def reserve_router_scratch(device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared ~64 KiB L2-hot scratch (part [4, 16, 256] fp32, ctr [1] int32)."""
+    dev = torch.device(device)
+    sc = _router_scratch.get(dev)
+    if sc is None:
+        assert not torch.cuda.is_current_stream_capturing(), "moe_router scratch must be allocated before capture"
+        part = torch.empty((4, 16, 256), dtype=torch.float32, device=dev)
+        ctr = torch.zeros((1,), dtype=torch.int32, device=dev)
+        sc = _router_scratch[dev] = (part, ctr)
+    return sc
+
+
+def _plain_router_weight(runner, ex) -> torch.Tensor | None:
+    if not (ROUTER_FUSE and ex.E == 256 and ex.H == 2048 and ex.top_k == 8):
+        return None
+    gate = getattr(runner, "gate", None)
+    if gate is None or getattr(gate, "bias", None) is not None:
+        return None
+    w = getattr(gate, "weight", None)
+    qm = getattr(gate, "quant_method", None)
+    if (not isinstance(w, torch.Tensor) or not w.is_cuda or w.dtype != torch.float16
+            or not w.is_contiguous() or tuple(w.shape) != (256, 2048)):
+        return None
+    if qm is not None and type(qm).__name__ != "UnquantizedLinearMethod":
+        return None
+    if not load_hip_router():
+        return None
+    reserve_router_scratch(w.device)
+    return w
 
 # EXL3_MOE_DEFER_COMBINE=1 (default): a decode MoE block returns its output buffer with the combine (weighted sum of
 # the routed outputs + sigmoid(x . gate) * shared) not yet launched. Its consumer, the next hyper-connection
@@ -241,7 +348,7 @@ class _SharedFused:
                 and (2 + 2 * S) * (ex.I // 128) <= self.counters.numel()
                 and (1 + S) * (ex.H // 128) <= self.counters.numel())
 
-    def forward_mr(self, ex, x, logits, gate_w):
+    def forward_mr(self, ex, x, logits, gate_w, router_w=None):
         from .moe_ops import _triton_kernels, triton_cdiv
         T, H, I, k = x.shape[0], ex.H, ex.I, ex.top_k
         S = T * k
@@ -250,13 +357,21 @@ class _SharedFused:
         x = x.contiguous()
         ws = ex.ws
         w = ws.w[:T].view(T, k)
-        lg = logits if logits.is_contiguous() else logits.contiguous()
         u_exp, u_cnt = ws.u_exp[:S], ws.u_cnt[:S]
         u_slot = ws.u_slot[:S * T].view(S, T)
-        s_pad = max(16, 1 << (S - 1).bit_length())
         tk = _triton_kernels()
-        tk[5][(1,)](lg, w, ws.idx, u_exp, u_cnt, u_slot,
-                    T_CONST=T, E=ex.E, TOPK=k, S_PAD=s_pad, WRITE_IDX=False, num_warps=4)
+        if router_w is not None:
+            logger.info_once(
+                "exl3rocm: %s=1: fused HIP WMMA MoE router+softmax+top8+dedup active",
+                ROUTER_FUSE_ENV,
+            )
+            part, ctr = reserve_router_scratch(x.device)
+            torch.ops.exl3_moe_router.fused_route_dedup(x, router_w, part, ctr, w, u_exp, u_cnt, u_slot)
+        else:
+            lg = logits if logits.is_contiguous() else logits.contiguous()
+            s_pad = max(16, 1 << (S - 1).bit_length())
+            tk[5][(1,)](lg, w, ws.idx, u_exp, u_cnt, u_slot,
+                        T_CONST=T, E=ex.E, TOPK=k, S_PAD=s_pad, WRITE_IDX=False, num_warps=4)
         gu = ws.gu[:2 * S].view(2 * S, I)
         sh_gu = self.sh_gu_mr[:2 * T].view(2, T, I)
         ok = self.E.exl3_mgemv_dedup_shared(
@@ -282,7 +397,7 @@ class _SharedFused:
                 K=k, BLOCK=BLOCK, HP=1 << (H - 1).bit_length())
         return _defer(out, dict(d=d, w=w, sh=sh_out, x=x, g=gate_w, k=k, T=T, H=H), launch)
 
-    def __call__(self, ex, x, logits, gate_w):
+    def __call__(self, ex, x, logits, gate_w, router_w=None):
         from .moe_ops import _triton_kernels, triton_cdiv
         H, I, k = ex.H, ex.I, ex.top_k
         S = k
@@ -291,9 +406,17 @@ class _SharedFused:
         x = x.contiguous()
         ws = ex.ws
         w = ws.w[:1].view(1, k)
-        lg = logits if logits.is_contiguous() else logits.contiguous()
         tk = _triton_kernels()
-        tk[2][(1,)](lg, w, ws.idx, S, E=ex.E, TOPK=k, DOUBLE=True)
+        if router_w is not None:
+            logger.info_once(
+                "exl3rocm: %s=1: fused HIP WMMA MoE router+softmax+top8+dedup active",
+                ROUTER_FUSE_ENV,
+            )
+            part, ctr = reserve_router_scratch(x.device)
+            torch.ops.exl3_moe_router.fused_route(x, router_w, part, ctr, w, ws.idx[0, :2 * S])
+        else:
+            lg = logits if logits.is_contiguous() else logits.contiguous()
+            tk[2][(1,)](lg, w, ws.idx, S, E=ex.E, TOPK=k, DOUBLE=True)
         gu = ws.gu[:2 * S].view(2 * S, I)
         ok = self.E.exl3_moe_shared_mgemv(x, x, ws.idx[0, :2 * S], ex.ptr_gu[0], ex.ptr_gu[1], ex.ptr_gu[2],
                                           *self.gu_ptrs, gu, self.sh_gu, self.counters,
@@ -369,8 +492,10 @@ def install():
         st = self.__dict__.get("_exl3_md")
         if st is None:
             ex = _eligible(self)
-            st = self.__dict__["_exl3_md"] = (ex, _SharedFused.make(self, ex) if ex is not None else None)
-        ex, sf = st
+            sf = _SharedFused.make(self, ex) if ex is not None else None
+            rw = _plain_router_weight(self.experts, ex) if (ex is not None and sf is not None) else None
+            st = self.__dict__["_exl3_md"] = (ex, sf, rw)
+        ex, sf, rw = st
         T = hidden_states.shape[0] if hidden_states.dim() == 2 else -1
         if ex is None or already_sequence_parallel or T < 1:
             return orig(self, hidden_states, already_sequence_parallel)
@@ -379,12 +504,18 @@ def install():
             return orig(self, hidden_states, already_sequence_parallel)
         x = hidden_states
         runner = self.experts
-        logits, _ = runner.gate(x)
         if sf is not None:
             if T == 1:
+                if rw is not None and x.dtype == torch.float16:
+                    return sf(ex, x, None, self.shared_expert.expert_gate.weight, router_w=rw)
+                logits, _ = runner.gate(x)
                 return sf(ex, x, logits, self.shared_expert.expert_gate.weight)
             if sf.can_mr(ex, T):
+                if rw is not None and x.dtype == torch.float16 and T <= 16:
+                    return sf.forward_mr(ex, x, None, self.shared_expert.expert_gate.weight, router_w=rw)
+                logits, _ = runner.gate(x)
                 return sf.forward_mr(ex, x, logits, self.shared_expert.expert_gate.weight)
+        logits, _ = runner.gate(x)
         se = self.shared_expert
         gu, _ = se.gate_up_proj(x)
         shared, _ = se.down_proj(se.act_fn(gu))

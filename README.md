@@ -58,7 +58,7 @@ vllm_plugin/tools/build_vllm_main.sh
 uvx --from huggingface_hub hf download Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB \
   --local-dir ~/models/qwen4-35b-a3b-unbound-exl3-16gb
 
-# 3. Serve (default profile: vision-mtp3-256k-host)
+# 3. Serve (auto-selects vision-dflash2-n6-256k-host if DFLASH_DIR is present, else vision-mtp3-256k-host)
 ./serve-qwen4.sh
 ```
 
@@ -107,9 +107,12 @@ ones. `./serve-qwen4.sh --list` prints the rest with their VRAM budgets: GPU-onl
   `0001`–`0014` on a pinned ROCm port of ExLlamaV3): trellis decode tuned to RDNA4's issue rate, multi-row GEMV for
   speculative verify windows, and fused MoE kernels for single tokens, verify windows of up to 16 tokens, and
   whole prefill chunks (WMMA, exact fixed-point combine).
-- **Triton fusions** ([`vllm_plugin/exl3rocm/`](vllm_plugin/exl3rocm)): single-launch GDN decode, INT8 W8A16
-  kernels for the hyper-connections and the DFlash2 drafter, deferred MoE combine, and an RDNA4 top-k/top-p
-  sampler.
+- **Native gfx1201 HIP & Triton fusions** ([`vllm_plugin/exl3rocm/`](vllm_plugin/exl3rocm)): co-resident 64-WG HIP
+  WMMA hyper-connection combine/norm + down + up (`EXL3_HC_FUSED_DU=1`), wave-parallel HIP WMMA MoE router +
+  softmax/top-8/dedup (`EXL3_MOE_ROUTER_FUSE=1`), W4A16 group-64 asymmetric INT4 DFlash2 drafter
+  (`EXL3_DFLASH_INT4=1`, `-100 MiB` VRAM vs INT8), overlapped multi-chunk PLE prefill prefetch + optional
+  `int8row` PLE sidecar (`EXL3_PLE_LOOKAHEAD=1`, `EXL3_PLE_INT8=auto`), single-launch GDN decode, deferred MoE
+  combine, and an RDNA4 top-k/top-p sampler.
 - **256k context on 16 GB:** vLLM's Octave KV cache (3–4 bits per value) and HiSparse with attention K/V in host
   RAM, ported to AMD. An L2-scratch residency kernel replaces HiSparse's LDS tables, whose 64 KiB limit on RDNA4
   otherwise rules out MTP-3 and DFlash2 with host KV.

@@ -16,7 +16,9 @@ logits), so outputs match it up to GEMM summation order.
 
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 
 import torch
 
@@ -27,6 +29,8 @@ logger = init_logger("vllm.exl3rocm")
 ENV = "EXL3_HC_DECODE"
 ENV_UP_INT8 = "EXL3_HC_UP_INT8"
 ENV_DOWN_INT8 = "EXL3_HC_DOWN_INT8"
+ENV_UP_HIP = "EXL3_HC_UP_HIP"
+ENV_FUSED_DU = "EXL3_HC_FUSED_DU"
 MAX_TOKENS = int(os.environ.get("EXL3_HC_DECODE_MAX_TOKENS", "8"))
 UP_BLOCK_H = int(os.environ.get("EXL3_HC_UP_BLOCK", "16"))
 DOWN_BLOCK_N = int(os.environ.get("EXL3_HC_DOWN_BLOCK", "4"))
@@ -42,9 +46,125 @@ UP_INT8 = os.environ.get(ENV_UP_INT8, "1") != "0"
 # EXL3_HC_EXL3=0) to group-128 int8 via w8a16_linear. Frees ~178 MiB VRAM and runs in ~9.7 us across M=1..8
 # (vs ~36.6 us in vLLM's swmmac_gemm at M=5..6 -> saves ~2.1 ms/step on DFlash2 N=5 and MTP-4!).
 DOWN_INT8 = os.environ.get(ENV_DOWN_INT8, "1") != "0" and not FUSE_DOWN
+# EXL3_HC_UP_HIP=1 (default): JIT-built native gfx1201 HIP WMMA hc_up_mix_int8 kernel.
+UP_HIP = os.environ.get(ENV_UP_HIP, "1") != "0"
+# EXL3_HC_FUSED_DU=1 (default): 64-WG co-resident single-launch HIP kernel fusing
+# [hc_combine_norm | grouped_gemma_rmsnorm] + W8A16 g128 hc_down(+inject) + INT8 hc_up_mix
+# on 64-CU gfx1201 (eliminates ~122 graph nodes/step and intermediate xn/d DRAM roundtrips).
+FUSED_DU = os.environ.get(ENV_FUSED_DU, "1") != "0"
 
 _k = None
 _dequant_buf: dict = {}
+_fused_du_scratch: dict = {}
+_HIP_LOADED: dict[str, bool] = {}
+_HIP_SRC = Path(__file__).resolve().parent / "csrc" / "hc_up_mix" / "hc_up_mix.hip"
+
+
+_coresident_ok: dict[int, bool] = {}
+
+
+def _has_64_cus(device) -> bool:
+    """True when the GPU can co-reside all 64 workgroups of `hc_fused_du_int8_kernel` simultaneously."""
+    dev = torch.device(device)
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    ok = _coresident_ok.get(idx)
+    if ok is not None:
+        return ok
+    try:
+        if load_hip_up_mix() and hasattr(torch.ops.exl3_hc, "fused_du_max_blocks"):
+            max_wgs = int(torch.ops.exl3_hc.fused_du_max_blocks(idx))
+            ok = max_wgs >= 64
+            _coresident_ok[idx] = ok
+            return ok
+        props = torch.cuda.get_device_properties(idx)
+        arch = getattr(props, "gcnArchName", "") or ""
+        # On RDNA3/4 (gfx11/gfx12), multi_processor_count reports WGPs (2 CUs each), so 32 WGPs == 64 CUs.
+        ok = (props.multi_processor_count >= 64) or (arch.startswith(("gfx11", "gfx12")) and props.multi_processor_count >= 32)
+        _coresident_ok[idx] = ok
+        return ok
+    except Exception:
+        return False
+
+
+def reserve_fused_du_scratch(device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shared ~0.32 MiB L2-hot scratch (xnorm [16, 8192] fp16, part [4, 16, 272] fp32, bar [2] int32)."""
+    dev = torch.device(device)
+    sc = _fused_du_scratch.get(dev)
+    if sc is None:
+        assert not torch.cuda.is_current_stream_capturing(), "hc_fused_du scratch must be allocated before capture"
+        xn_buf = torch.empty((16, 8192), dtype=torch.float16, device=dev)
+        part = torch.empty((4, 16, 272), dtype=torch.float32, device=dev)
+        bar = torch.zeros((2,), dtype=torch.int32, device=dev)
+        sc = _fused_du_scratch[dev] = (xn_buf, part, bar)
+    return sc
+
+
+def _hip_build_dir() -> Path:
+    h = hashlib.sha256()
+    h.update(_HIP_SRC.read_bytes())
+    h.update(torch.__version__.encode())
+    root = Path(
+        os.environ.get(
+            "EXL3_HC_UP_HIP_BUILD",
+            Path.home() / ".cache" / "exl3rocm" / "hc_up_mix",
+        )
+    )
+    return root / h.hexdigest()[:16]
+
+
+def load_hip_up_mix(verbose: bool = False) -> bool:
+    """JIT-build (once per torch version) and load `torch.ops.exl3_hc.up_mix_int8`."""
+    if "ok" in _HIP_LOADED:
+        return _HIP_LOADED["ok"]
+    _HIP_LOADED["ok"] = False
+    if not torch.version.hip or not _HIP_SRC.is_file():
+        return False
+    try:
+        out = _hip_build_dir()
+        lib = out / "exl3_hc_up_mix.so"
+        if not lib.exists():
+            from torch.utils import cpp_extension
+
+            src_dir = out / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            src_dst = src_dir / "hc_up_mix.hip"
+            src_text = _HIP_SRC.read_text()
+            if not src_dst.exists() or src_dst.read_text() != src_text:
+                src_dst.write_text(src_text)
+            arch = os.environ.get("PYTORCH_ROCM_ARCH", "gfx1201")
+            cpp_extension.load(
+                name="exl3_hc_up_mix",
+                sources=[str(src_dst)],
+                extra_cflags=["-O3", "-std=c++20"],
+                extra_cuda_cflags=[
+                    "-O3",
+                    "-std=c++20",
+                    f"--offload-arch={arch}",
+                    "-fno-gpu-rdc",
+                ],
+                build_directory=str(out),
+                with_cuda=True,
+                is_python_module=False,
+                is_standalone=False,
+                keep_intermediates=False,
+                verbose=verbose,
+            )
+            if not lib.exists():
+                raise RuntimeError(f"hc_up_mix: build produced no {lib}")
+        else:
+            torch.ops.load_library(str(lib))
+        _HIP_LOADED["ok"] = hasattr(torch.ops.exl3_hc, "up_mix_int8")
+        _HIP_LOADED["fused_du"] = hasattr(torch.ops.exl3_hc, "fused_du_int8")
+        if _HIP_LOADED["ok"]:
+            logger.info_once(
+                "exl3rocm: %s=1: native gfx1201 HIP hc_up_mix_int8%s kernel loaded",
+                ENV_UP_HIP,
+                " + fused_du_int8" if _HIP_LOADED["fused_du"] else "",
+            )
+    except Exception as e:
+        logger.warning("exl3rocm: native HIP hc_up_mix failed to load (%s); falling back to Triton", e)
+        _HIP_LOADED["ok"] = False
+    return _HIP_LOADED["ok"]
 
 
 def _up_dequant_buf(device, shape):
@@ -196,8 +316,21 @@ def up_mix(down_and_injection, xn, w_up, hc_count, lowrank):
     M, D = xn.shape
     hc_dim = D // hc_count
     y = torch.empty((M, hc_dim), dtype=torch.float16, device=xn.device)
-    ks = _kernels()
     is_int8 = isinstance(w_up, tuple)
+    if (
+        is_int8
+        and UP_HIP
+        and lowrank == 256
+        and hc_count == 4
+        and 1 <= M <= 16
+        and down_and_injection.stride(-1) == 1
+        and xn.stride(-1) == 1
+        and load_hip_up_mix()
+    ):
+        wq, sc = w_up
+        torch.ops.exl3_hc.up_mix_int8(down_and_injection, xn, wq, sc, y, hc_count)
+        return y
+    ks = _kernels()
     if M == 1:
         nw = 8 if UP_BLOCK_H >= 16 else 4
         if is_int8:
@@ -347,6 +480,9 @@ def _quantize_hc_down(hc):
             del mod._parameters["weight"]
         mod.__dict__.pop("_exl3_host_weight", None)
     hc.__dict__["_exl3_down_int8"] = True
+    hc.__dict__["_exl3_down_int8_pair"] = (wq, sc_t)
+    if FUSED_DU and UP_HIP and load_hip_up_mix() and _has_64_cus(wq.device):
+        reserve_fused_du_scratch(wq.device)
     hc.__dict__.pop("_exl3_hcd", None)
     logger.info_once("exl3rocm: %s=1: Qwen4 hyper-connection down-projections quantized to W8A16 g128 int8 "
                      "(frees ~178 MiB VRAM and eliminates M>=5 swmmac cliff; %s=0 to disable)",
@@ -381,6 +517,49 @@ def _state(hc):
             logger.info("exl3rocm: %s: a hyper-connection uses vLLM's path (up weight not plain fp16 [%d, %d])",
                         ENV, hc.hyper_hidden_size, hc.hc_lowrank)
     return st
+
+
+def _can_fused_du(hc, x, w_up) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not (FUSED_DU and UP_HIP and isinstance(w_up, tuple)):
+        return None
+    dn_pair = hc.__dict__.get("_exl3_down_int8_pair")
+    if dn_pair is None:
+        return None
+    if (hc.hc_count != 4 or hc.hidden_size != 2048 or hc.hc_lowrank != 256
+            or not (1 <= x.shape[0] <= 16) or x.stride(-1) != 1):
+        return None
+    if not (load_hip_up_mix() and _HIP_LOADED.get("fused_du", False) and _has_64_cus(x.device)):
+        return None
+    return dn_pair
+
+
+def fused_du(
+    mode: int,
+    res_in: torch.Tensor,
+    blk_in: torch.Tensor,
+    prev_inj: torch.Tensor,
+    nw: torch.Tensor,
+    dn_pair: tuple[torch.Tensor, torch.Tensor],
+    up_pair: tuple[torch.Tensor, torch.Tensor],
+    has_inj: bool,
+    eps: float,
+    xn_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run 64-WG co-resident fused HC block. Returns (res_out_or_in, y_out, inj_out_or_None)."""
+    M = res_in.shape[0] if mode != 0 else xn_override.shape[0]
+    dev = res_in.device if mode != 0 else xn_override.device
+    xn_scratch, part, bar = reserve_fused_du_scratch(dev)
+    xn_buf = xn_override if mode == 0 else xn_scratch
+    res_out = torch.empty((M, 8192), dtype=torch.float16, device=dev) if mode == 2 else res_in
+    y_out = torch.empty((M, 2048), dtype=torch.float16, device=dev)
+    inj_out = torch.empty((M, 4), dtype=torch.float16, device=dev) if has_inj else y_out
+    wq_dn, sc_dn_t = dn_pair
+    wq_up, sc_up = up_pair
+    torch.ops.exl3_hc.fused_du_int8(
+        mode, res_in, blk_in, prev_inj, nw, wq_dn, sc_dn_t, wq_up, sc_up,
+        res_out, xn_buf, part, bar, y_out, inj_out, has_inj, float(eps),
+    )
+    return res_out, y_out, (inj_out if has_inj else None)
 
 
 def install():
@@ -425,6 +604,14 @@ def install():
         if not ok or hidden_states.dim() != 2 or not 1 <= hidden_states.shape[0] <= MAX_TOKENS \
                 or hidden_states.dtype != torch.float16:
             return orig_mix(self, hidden_states)
+        dn_pair = _can_fused_du(self, hidden_states, w_up)
+        if dn_pair is not None and self.hc_norm.weight.is_contiguous():
+            logger.info_once("exl3rocm: %s=1: co-resident 64-WG HIP fused HC combine/norm+down+up active", ENV_FUSED_DU)
+            _, y_out, inj = fused_du(
+                1, hidden_states, hidden_states, hidden_states, self.hc_norm.weight,
+                dn_pair, w_up, bool(self.use_combine), self.config.rms_norm_eps,
+            )
+            return hidden_states, y_out, inj
         xn = grouped_gemma_rmsnorm(hidden_states, self.hc_norm.weight, self.config.rms_norm_eps, self.hc_count)
         d, injection = _down(self, xn)
         return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
@@ -439,14 +626,29 @@ def install():
             if pend is not None:
                 pend[2]()
             return orig_cm(self, hidden_states, prev_block_output, prev_injection)
+        dn_pair = _can_fused_du(self, hidden_states, w_up)
         if pend is not None and w_down is None:
             hidden_states, xn = moe_decode.moe_combine_hc_norm(pend, hidden_states, prev_injection,
                                                                self.hc_norm.weight, self.config.rms_norm_eps,
                                                                self.hc_count)
+            if dn_pair is not None and xn.stride(-1) == 1:
+                logger.info_once("exl3rocm: %s=1: co-resident 64-WG HIP fused HC combine/norm+down+up active", ENV_FUSED_DU)
+                _, y_out, inj = fused_du(
+                    0, hidden_states, prev_block_output, prev_injection, self.hc_norm.weight,
+                    dn_pair, w_up, bool(self.use_combine), self.config.rms_norm_eps, xn_override=xn,
+                )
+                return hidden_states, y_out, inj
             d, injection = _down(self, xn)
             return hidden_states, up_mix(d, xn, w_up, self.hc_count, self.hc_lowrank), injection
         if pend is not None:
             pend[2]()
+        if w_down is None and dn_pair is not None and self.hc_norm.weight.is_contiguous():
+            logger.info_once("exl3rocm: %s=1: co-resident 64-WG HIP fused HC combine/norm+down+up active", ENV_FUSED_DU)
+            res_out, y_out, inj = fused_du(
+                2, hidden_states, prev_block_output, prev_injection, self.hc_norm.weight,
+                dn_pair, w_up, bool(self.use_combine), self.config.rms_norm_eps,
+            )
+            return res_out, y_out, inj
         if w_down is not None:
             hidden_states, xn, d = combine_norm_down(
                 hidden_states, prev_block_output, prev_injection, self.hc_norm.weight, w_down,

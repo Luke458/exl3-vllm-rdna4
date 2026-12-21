@@ -256,27 +256,39 @@ def _apply_residual_scale(model, model_cls, scale: float) -> None:
 
 
 def _quantize_dflash_drafter(model) -> None:
-    """Post-load W8A16 group-128 int8 quantization of the DFlash2 drafter's dense fp16 linears
-    plus its derived ``_fused_kv_weight`` (~521 MiB -> ~265 MiB, freeing ~256 MiB of VRAM and
-    speeding up drafter GEMMs ~3x on gfx1201). ``EXL3_DFLASH_INT8=0`` keeps fp16."""
-    if os.environ.get("EXL3_DFLASH_INT8", "1") == "0":
+    """Post-load quantization of the DFlash2 drafter's dense fp16 linears + ``_fused_kv_weight``:
+    - ``EXL3_DFLASH_INT4=1`` (default): group-64 asymmetric uint4 via native gfx1201 HIP WMMA
+      (``w4a16_linear.py``), shrinking ~521 MiB fp16 -> ~147–172 MiB (frees ~93–118 MiB more VRAM
+      than INT8 and cuts drafter GEMMs further). Set ``EXL3_DFLASH_INT4_KEEP_FC=1`` (default) to keep
+      the 5-layer-concat ``fc`` projection and tiny <=2 MiB projections at INT8 g128 to preserve
+      acceptance rate; set ``=0`` to quantize every eligible linear to INT4.
+    - ``EXL3_DFLASH_INT4=0`` & ``EXL3_DFLASH_INT8=1``: group-128 int8 via ``w8a16_linear.py`` (~265 MiB).
+    - Both ``0``: keep fp16."""
+    use_int4 = os.environ.get("EXL3_DFLASH_INT4", "1") != "0"
+    use_int8 = os.environ.get("EXL3_DFLASH_INT8", "1") != "0"
+    if not (use_int4 or use_int8):
         return
     import torch
     from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 
-    from . import w8a16_linear
+    from . import w4a16_linear, w8a16_linear
 
     inner = getattr(model, "model", None)
     if inner is None or getattr(inner, "_exl3_dflash_int8", False):
         return
-    method = w8a16_linear.W8A16G128LinearMethod()
-    n_mod = 0
-    bytes_before = 0
-    bytes_after = 0
-    max_ws = 0
+
+    if use_int4 and not w4a16_linear.load_hip_w4a16():
+        use_int4 = False
+    keep_fc = os.environ.get("EXL3_DFLASH_INT4_KEEP_FC", "1") != "0"
+    m8 = w8a16_linear.W8A16G128LinearMethod()
+    m4 = w4a16_linear.W4A16G64LinearMethod() if use_int4 else None
+
+    n_mod4 = n_mod8 = 0
+    bytes_before = bytes_after = 0
+    max_ws8 = 0
     dev = None
     with torch.no_grad():
-        for mod in inner.modules():
+        for name, mod in inner.named_modules():
             if not isinstance(mod, LinearBase):
                 continue
             if not isinstance(getattr(mod, "quant_method", None), UnquantizedLinearMethod):
@@ -288,51 +300,82 @@ def _quantize_dflash_drafter(model) -> None:
             if k % w8a16_linear.GROUP_SIZE != 0 or n * k < 256 * w8a16_linear.GROUP_SIZE:
                 continue
             dev = w.device
-            wq, sc_t = w8a16_linear.quantize_w8a16_g128(w.data)
             bytes_before += w.numel() * w.element_size()
-            bytes_after += wq.numel() * wq.element_size() + sc_t.numel() * sc_t.element_size()
-            _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
-            if sk > 1:
-                max_ws = max(max_ws, sk * 16 * n)
-            mod.register_buffer("exl3_wq", wq, persistent=False)
-            mod.register_buffer("exl3_sc_t", sc_t, persistent=False)
-            mod.quant_method = method
+            # Keep `fc` (5-layer concat) and tiny <=2 MiB linears at INT8 when keep_fc=True
+            want_int4 = (
+                use_int4
+                and n % 16 == 0
+                and k % w4a16_linear.GROUP_SIZE == 0
+                and not (keep_fc and (name == "fc" or name.endswith(".fc") or w.nbytes <= 2 * 1024 * 1024))
+            )
+            if want_int4:
+                wq4, sz4 = w4a16_linear.quantize_w4a16_g64(w.data)
+                bytes_after += wq4.nbytes + sz4.nbytes
+                mod.register_buffer("exl3_wq4", wq4, persistent=False)
+                mod.register_buffer("exl3_sz4", sz4, persistent=False)
+                mod.quant_method = m4
+                n_mod4 += 1
+            elif use_int8:
+                wq, sc_t = w8a16_linear.quantize_w8a16_g128(w.data)
+                bytes_after += wq.nbytes + sc_t.nbytes
+                _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
+                if sk > 1:
+                    max_ws8 = max(max_ws8, sk * 16 * n)
+                mod.register_buffer("exl3_wq", wq, persistent=False)
+                mod.register_buffer("exl3_sc_t", sc_t, persistent=False)
+                mod.quant_method = m8
+                n_mod8 += 1
+            else:
+                bytes_after += w.numel() * w.element_size()
+                continue
             if "weight" in mod._parameters:
                 del mod._parameters["weight"]
-            n_mod += 1
 
         fkv = getattr(inner, "_fused_kv_weight", None)
         if fkv is not None and fkv.is_cuda and fkv.ndim == 2 and fkv.dtype == torch.float16 \
                 and fkv.shape[1] % w8a16_linear.GROUP_SIZE == 0:
             n, k = fkv.shape
             dev = fkv.device
-            wq, sc_t = w8a16_linear.quantize_w8a16_g128(fkv)
             bytes_before += fkv.numel() * fkv.element_size()
-            bytes_after += wq.numel() * wq.element_size() + sc_t.numel() * sc_t.element_size()
-            _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
-            if sk > 1:
-                max_ws = max(max_ws, sk * 16 * n)
-            inner._exl3_fused_kv_wq = wq
-            inner._exl3_fused_kv_sc = sc_t
-            inner._fused_kv_weight = None
-            n_mod += 1
+            if use_int4 and n % 16 == 0 and k % w4a16_linear.GROUP_SIZE == 0:
+                wq4, sz4 = w4a16_linear.quantize_w4a16_g64(fkv)
+                bytes_after += wq4.nbytes + sz4.nbytes
+                inner._exl3_fused_kv_wq4 = wq4
+                inner._exl3_fused_kv_sz4 = sz4
+                inner._fused_kv_weight = None
+                n_mod4 += 1
+            elif use_int8:
+                wq, sc_t = w8a16_linear.quantize_w8a16_g128(fkv)
+                bytes_after += wq.nbytes + sc_t.nbytes
+                _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
+                if sk > 1:
+                    max_ws8 = max(max_ws8, sk * 16 * n)
+                inner._exl3_fused_kv_wq = wq
+                inner._exl3_fused_kv_sc = sc_t
+                inner._fused_kv_weight = None
+                n_mod8 += 1
+            else:
+                bytes_after += fkv.numel() * fkv.element_size()
 
-    if n_mod == 0:
+    if n_mod4 == 0 and n_mod8 == 0:
         return
-    if dev is not None and max_ws > 0:
-        w8a16_linear.reserve_splitk_ws(dev, max_ws)
+    if dev is not None:
+        if n_mod4 > 0:
+            w4a16_linear.reserve_splitk_ws(dev)
+        if max_ws8 > 0:
+            w8a16_linear.reserve_splitk_ws(dev, max_ws8)
     inner._exl3_dflash_int8 = True
     torch.cuda.empty_cache()
     freed_mib = (bytes_before - bytes_after) / 2**20
     logger.info(
-        "exl3rocm: EXL3_DFLASH_INT8=1: quantized %d DFlash drafter linears to W8A16 g128 "
+        "exl3rocm: DFlash drafter quantized: %d W4A16-g64 + %d W8A16-g128 linears "
         "(%.0f -> %.0f MiB, %.0f MiB VRAM freed)",
-        n_mod, bytes_before / 2**20, bytes_after / 2**20, freed_mib,
+        n_mod4, n_mod8, bytes_before / 2**20, bytes_after / 2**20, freed_mib,
     )
 
 
 def _patch_dflash_context_kv() -> None:
-    """Use the quantized ``_exl3_fused_kv_wq`` inside ``DFlashQwen3Model._project_context_kv_token_major``."""
+    """Use quantized ``_exl3_fused_kv_wq4`` / ``_exl3_fused_kv_wq`` inside ``_project_context_kv_token_major``."""
     from vllm.model_executor.models import qwen3_dflash
 
     model_cls = qwen3_dflash.DFlashQwen3Model
@@ -342,6 +385,14 @@ def _patch_dflash_context_kv() -> None:
 
     @functools.wraps(orig)
     def _project_context_kv_token_major(self, context_states, num_ctx, num_layers, num_kv_heads, head_dim):
+        wq4 = getattr(self, "_exl3_fused_kv_wq4", None)
+        if wq4 is not None:
+            import torch
+            from . import w4a16_linear  # noqa: F401
+
+            normed = self._normalize_context_states(context_states)
+            all_kv_flat = torch.ops.exl3rocm.w4a16_g64_linear(normed, wq4, self._exl3_fused_kv_sz4, self._fused_kv_bias)
+            return all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
         wq = getattr(self, "_exl3_fused_kv_wq", None)
         if wq is None:
             return orig(self, context_states, num_ctx, num_layers, num_kv_heads, head_dim)

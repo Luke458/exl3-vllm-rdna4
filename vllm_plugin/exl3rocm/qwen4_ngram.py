@@ -33,6 +33,7 @@ EXL3_PLE_MMAP=0 keeps vLLM's pinned table.
 
 from __future__ import annotations
 
+import concurrent.futures
 import glob
 import json
 import mmap
@@ -49,6 +50,13 @@ import torch
 _HOST_UNIQUE = os.environ.get("EXL3_PLE_HOST_UNIQUE", "1") != "0"
 # EXL3_PLE_PREFETCH=0: gathers fault their cold rows in one at a time (ShardedRowSource._prefetch)
 _PREFETCH = os.environ.get("EXL3_PLE_PREFETCH", "1") != "0"
+# EXL3_PLE_LOOKAHEAD=0: disable async background prefill lookahead of chunk i+1 during chunk i GPU forward
+_LOOKAHEAD = os.environ.get("EXL3_PLE_LOOKAHEAD", "1") != "0"
+# EXL3_PLE_INT8=auto|1|0: use compact 130 B/row int8+fp16-scale PLE sidecar (ngram_embedding_int8.safetensors)
+# if present beside the checkpoint (~19.4 GiB vs 38.15 GiB BF16 -> stays resident in host RAM).
+_INT8_MODE = os.environ.get("EXL3_PLE_INT8", "auto").strip().lower()
+_INT8_SIDECAR_NAME = "ngram_embedding_int8.safetensors"
+_INT8_FORMAT = "exl3_ple_int8row"
 
 ENV_ENABLE = "EXL3_PLE_MMAP"
 
@@ -72,6 +80,7 @@ class TensorLoc:
 
 
 _headers: dict[str, dict[str, TensorLoc]] = {}
+_header_meta: dict[str, dict[str, str]] = {}
 
 
 def read_safetensors_header(path: str) -> dict[str, TensorLoc]:
@@ -82,13 +91,157 @@ def read_safetensors_header(path: str) -> dict[str, TensorLoc]:
         with open(path, "rb") as f:
             (n,) = struct.unpack("<Q", f.read(8))
             header = json.loads(f.read(n))
-        base, locs = 8 + n, {}
+        base, locs, meta = 8 + n, {}, {}
         for name, info in header.items():
-            if name != "__metadata__":
+            if name == "__metadata__":
+                if isinstance(info, dict):
+                    meta = {str(k): str(v) for k, v in info.items()}
+            else:
                 s, e = info["data_offsets"]
                 locs[name] = TensorLoc(path, name, info["dtype"], tuple(info["shape"]), base + s, base + e)
         _headers[path] = locs
+        _header_meta[path] = meta
     return locs
+
+
+def read_safetensors_metadata(path: str) -> dict[str, str]:
+    path = os.path.realpath(path)
+    read_safetensors_header(path)
+    return _header_meta.get(path, {})
+
+
+def compute_ple_ngram_ids_cpu(
+    tokens: np.ndarray,
+    context: np.ndarray,
+    multipliers: np.ndarray,
+    sizes: np.ndarray,
+    offsets: np.ndarray,
+    eos_token_id: int,
+    heads_per_ngram: int,
+) -> np.ndarray:
+    """Exact CPU replica of vLLM's `_ple_ngram_ids_kernel` for a single contiguous token slice.
+
+    tokens:  int32/int64 [T]
+    context: int32/int64 [ctx_len] (ordered oldest..newest, padded with eos_token_id)
+    Returns: int64 [T, ctx_len * heads_per_ngram] matching GPU `ple_ngram_ids` bit-for-bit.
+    """
+    tok64 = np.asarray(tokens, dtype=np.int64).reshape(-1)
+    ctx64 = np.asarray(context, dtype=np.int64).reshape(-1)
+    mult_u64 = np.asarray(multipliers, dtype=np.int64).view(np.uint64)
+    sizes64 = np.asarray(sizes, dtype=np.int64)
+    offs64 = np.asarray(offsets, dtype=np.int64)
+    T = int(tok64.shape[0])
+    ctx_len = int(ctx64.shape[0])
+    hpn = int(heads_per_ngram)
+    num_heads = ctx_len * hpn
+    if T == 0:
+        return np.empty((0, num_heads), dtype=np.int64)
+
+    ngram_order = (np.arange(num_heads, dtype=np.int64) // hpn) + 2
+    eos = int(eos_token_id)
+    with np.errstate(over="ignore"):
+        cur = (tok64.view(np.uint64) * mult_u64[0]).view(np.int64)
+        mixed = np.broadcast_to(cur[:, None], (T, num_heads)).copy()
+        crossed = np.zeros(T, dtype=bool)
+        for shift in range(1, ctx_len + 1):
+            cand = np.empty(T, dtype=np.int64)
+            n_ctx = min(shift, T)
+            if n_ctx > 0:
+                c0 = ctx_len - shift
+                cand[:n_ctx] = ctx64[c0 : c0 + n_ctx]
+            if T > shift:
+                cand[shift:] = tok64[:-shift]
+            if crossed.any():
+                cand = np.where(crossed, eos, cand)
+            crossed |= (cand == eos)
+            term = (cand.view(np.uint64) * mult_u64[shift]).view(np.int64)
+            hmask = ngram_order > shift
+            mixed[:, hmask] ^= term[:, None]
+    # NumPy remainder on signed int64 with positive sizes matches torch.remainder / Triton [0, size)
+    return np.remainder(mixed, sizes64[None, :]) + offs64[None, :]
+
+
+_INT8_DEQUANT_KERNEL = None
+
+
+def _ple_int8_gather_dequant_gpu(
+    rows_dev_u8: torch.Tensor,
+    inverse: torch.Tensor,
+    out_bf16_or_fp: torch.Tensor,
+    row_dim: int,
+) -> None:
+    """Gather unique int8row-packed rows `[U, row_dim + 2]` by `inverse [N]` and dequantize to `out [N, row_dim]`."""
+    global _INT8_DEQUANT_KERNEL
+    if _INT8_DEQUANT_KERNEL is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _k_gather_dequant(
+            rows_ptr, inv_ptr, out_ptr,
+            N,
+            ROW_DIM: tl.constexpr,
+            ROW_BYTES: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            r_offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+            rmask = r_offs < N
+            uid = tl.load(inv_ptr + r_offs, mask=rmask, other=0).to(tl.int64)
+            base = uid * ROW_BYTES
+            d_offs = tl.arange(0, ROW_DIM)
+            q_u8 = tl.load(rows_ptr + base[:, None] + d_offs[None, :], mask=rmask[:, None], other=0)
+            q_i8 = q_u8.to(tl.int8).to(tl.float32)
+            lo = tl.load(rows_ptr + base + ROW_DIM, mask=rmask, other=0).to(tl.uint16)
+            hi = tl.load(rows_ptr + base + ROW_DIM + 1, mask=rmask, other=0).to(tl.uint16)
+            sc = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+            vals = q_i8 * sc[:, None]
+            tl.store(out_ptr + r_offs[:, None] * ROW_DIM + d_offs[None, :], vals, mask=rmask[:, None])
+
+        _INT8_DEQUANT_KERNEL = _k_gather_dequant
+
+    N = int(inverse.numel())
+    if N == 0:
+        return
+    BLOCK_N = 16
+    grid = ((N + BLOCK_N - 1) // BLOCK_N,)
+    _INT8_DEQUANT_KERNEL[grid](
+        rows_dev_u8, inverse, out_bf16_or_fp.view(-1, row_dim),
+        N,
+        ROW_DIM=row_dim,
+        ROW_BYTES=row_dim + 2,
+        BLOCK_N=BLOCK_N,
+        num_warps=4,
+    )
+
+
+def find_int8_sidecar(search_dirs: list[str], expected_rows: int, expected_dim: int) -> tuple[str, int, int] | None:
+    """Locate a valid `exl3_ple_int8row` sidecar safetensors file -> `(path, data_offset, row_bytes)`."""
+    mode = os.environ.get("EXL3_PLE_INT8", _INT8_MODE).strip().lower()
+    if mode in ("0", "false", "off", "no"):
+        return None
+    override = os.environ.get("EXL3_PLE_INT8_PATH", "").strip()
+    cands = [override] if override else [os.path.join(d, _INT8_SIDECAR_NAME) for d in search_dirs]
+    for p in cands:
+        if not p or not os.path.isfile(p):
+            continue
+        meta = read_safetensors_metadata(p)
+        if meta.get("format") != _INT8_FORMAT:
+            if override or mode in ("1", "true", "on", "yes"):
+                raise ValueError(f"EXL3_PLE_INT8: {p} has format {meta.get('format')!r}, expected {_INT8_FORMAT!r}")
+            continue
+        locs = read_safetensors_header(p)
+        loc = locs.get("ple_int8_rows")
+        want_rb = expected_dim + 2
+        if loc is None or loc.dtype != "U8" or loc.shape != (expected_rows, want_rb):
+            raise ValueError(
+                f"EXL3_PLE_INT8: {p} tensor ple_int8_rows shape/dtype mismatch "
+                f"(got {None if loc is None else (loc.dtype, loc.shape)}, want ('U8', ({expected_rows}, {want_rb})))"
+            )
+        return os.path.realpath(p), loc.start, want_rb
+    if override or mode in ("1", "true", "on", "yes"):
+        raise FileNotFoundError(f"EXL3_PLE_INT8={mode} requested but no {_INT8_SIDECAR_NAME} found in {cands}")
+    return None
 
 
 class ShardedRowSource:
@@ -144,10 +297,27 @@ class ShardedRowSource:
         rb, adv, willneed = self.row_bytes, os.posix_fadvise, os.POSIX_FADV_WILLNEED
         for r, f in enumerate(self._run_files):
             fd = self._fds[f]
-            for b in byte[cuts[r]:cuts[r + 1]].tolist():
-                adv(fd, b, rb, willneed)
+            seg = byte[cuts[r]:cuts[r + 1]]
+            n = seg.numel()
+            if n == 0:
+                continue
+            if n >= 512:
+                # Deduplicate by 4 KiB page for prefill-sized gathers (avoids redundant fadvise syscalls,
+                # especially on compact 130 B/row int8row sidecars where ~31 rows share a page).
+                b_np = seg.numpy()
+                lo_pg = b_np >> 12
+                hi_pg = (b_np + (rb - 1)) >> 12
+                if (hi_pg != lo_pg).any():
+                    pages = np.unique(np.concatenate((lo_pg, hi_pg))) << 12
+                else:
+                    pages = np.unique(lo_pg) << 12
+                for p in pages.tolist():
+                    adv(fd, p, 4096, willneed)
+            else:
+                for b in seg.tolist():
+                    adv(fd, b, rb, willneed)
 
-    def gather_sorted(self, uids: torch.Tensor, out: torch.Tensor) -> None:
+    def gather_sorted(self, uids: torch.Tensor, out: torch.Tensor, *, background: bool = False) -> None:
         """uids: sorted, unique, contiguous int64 CPU. out: contiguous uint8 [>= U, row_bytes] CPU."""
         U = uids.numel()
         if U == 0:
@@ -159,6 +329,25 @@ class ShardedRowSource:
         cuts = [0] + torch.searchsorted(uids, self._run_bounds).tolist() + [U]
         if self._fds:
             self._prefetch(byte, cuts)
+        if background and U >= 2048:
+            # Avoid mutating global torch intra-op thread count from a background thread; fan out
+            # index_select slices (releases GIL) across a worker pool so cold page faults overlap.
+            pool = getattr(self, "_bg_pool", None)
+            if pool is None:
+                pool = self._bg_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(8, self.threads), thread_name_prefix="ple-gather"
+                )
+            futs = []
+            chunk = max(512, (U + 7) // 8)
+            for r, f in enumerate(self._run_files):
+                i0, i1 = cuts[r], cuts[r + 1]
+                win = self._wins[f]
+                for s in range(i0, i1, chunk):
+                    e = min(s + chunk, i1)
+                    futs.append(pool.submit(torch.index_select, win, 0, byte[s:e], out=out[s:e]))
+            for fut in futs:
+                fut.result()
+            return
         # vLLM workers usually run torch with 1 intra-op thread. For prefill-sized gathers, raise it
         # for the gather only: index_select's parallel_for then keeps many cold page faults in flight
         # (cold rows ~4x faster than 1 thread) and warm 65k-row gathers take ~1 ms instead of ~3 ms
@@ -284,27 +473,54 @@ def _embedding_cls():
             self._search_dirs = [model] if model and os.path.isdir(model) else []
             self._shards: dict[int, tuple[str, int, int]] = {}
             self._source: ShardedRowSource | None = None
+            self._int8_sidecar: bool = False
+            self._src_row_bytes: int | None = None
             self._bound = False
             self._staging = None
+            self._active_slot = 0
+            self._h2d_events: list[torch.cuda.Event | None] = [None, None]
+            self._h2d_recorded: list[bool] = [False, False]
+            self._la_exec: concurrent.futures.ThreadPoolExecutor | None = None
+            self._la_pending: tuple[tuple, concurrent.futures.Future] | None = None
+            self._la_hits = 0
+            self._la_misses = 0
 
         def allocate_embedding_weight(self, num_embeddings, embedding_dim, dtype):
             return torch.empty(0, embedding_dim, dtype=dtype)  # rows stay in the checkpoint files
 
         def _alloc_buffers(self, dev):
             n = self._max_tokens * self._heads
-            w = self._row_bytes // 8
+            src_rb = self._src_row_bytes or self._row_bytes
             # Graph inputs: allocated once before capture, fixed address for the whole run
             self._staging = torch.zeros((self._max_tokens, self._heads, self.embedding_dim),
                                         dtype=self._row_dtype, device=dev)
             self._staging_words = self._staging.view(-1, self.embedding_dim).view(torch.int64)  # [n, w]
             self._ids_dev = torch.zeros((self._max_tokens, self._heads), dtype=torch.int64, device=dev)
-            self._rows_dev = torch.empty((n, w), dtype=torch.int64, device=dev)
-            self._uids_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
-            self._rows_host = torch.empty((n, self._row_bytes), dtype=torch.uint8, pin_memory=True)
+            if self._int8_sidecar:
+                self._rows_dev = torch.empty((n, src_rb), dtype=torch.uint8, device=dev)
+            else:
+                w = self._row_bytes // 8
+                self._rows_dev = torch.empty((n, w), dtype=torch.int64, device=dev)
+            nslots = 2 if (_LOOKAHEAD and _HOST_UNIQUE) else 1
+            self._uids_host_pair = [torch.empty(n, dtype=torch.int64, pin_memory=True) for _ in range(nslots)]
+            self._rows_host_pair = [torch.empty((n, src_rb), dtype=torch.uint8, pin_memory=True) for _ in range(nslots)]
+            self._uids_host = self._uids_host_pair[0]
+            self._rows_host = self._rows_host_pair[0]
             if _HOST_UNIQUE:
                 self._ids_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
-                self._inv_host = torch.empty(n, dtype=torch.int64, pin_memory=True)
+                self._inv_host_pair = [torch.empty(n, dtype=torch.int64, pin_memory=True) for _ in range(nslots)]
+                self._inv_host = self._inv_host_pair[0]
                 self._inv_dev = torch.empty(n, dtype=torch.int64, device=dev)
+            if dev.type == "cuda":
+                self._h2d_events = [torch.cuda.Event() for _ in range(nslots)]
+                self._h2d_recorded = [False] * nslots
+            else:
+                self._h2d_events = [None] * nslots
+                self._h2d_recorded = [False] * nslots
+            if nslots == 2 and self._la_exec is None:
+                self._la_exec = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="ple-la"
+                )
 
         def weight_loader(self, param, loaded_weight, checkpoint_start=None):
             if self._bound:
@@ -334,6 +550,26 @@ def _embedding_cls():
             if self._row_dtype is None:  # no shards (dummy weights): stage zeros in the table dtype
                 self._row_dtype = self.weight.dtype
                 self._row_bytes = self.embedding_dim * self.weight.element_size()
+            sidecar = None
+            if self._shards and not self._dummy:
+                sidecar = find_int8_sidecar(self._search_dirs, self.org_vocab_size, self.embedding_dim)
+            if sidecar is not None:
+                sc_path, sc_off, sc_rb = sidecar
+                self._int8_sidecar = True
+                self._src_row_bytes = sc_rb
+                self._source = ShardedRowSource([(sc_path, sc_off, self.org_vocab_size)], sc_rb)
+                self._shards = {}
+                if self._staging is None:
+                    self._alloc_buffers(torch.device("cuda", torch.cuda.current_device()))
+                logger.info(
+                    "PLE table %s served from compact int8row sidecar %s "
+                    "(%.2f GiB vs %.2f GiB %s; staging %d tokens x %d heads, lookahead=%s)",
+                    self.prefix, sc_path, self.org_vocab_size * sc_rb / 2**30,
+                    self.org_vocab_size * self._row_bytes / 2**30, self._row_dtype,
+                    self._max_tokens, self._heads, "on" if (_LOOKAHEAD and _HOST_UNIQUE) else "off",
+                )
+                return
+            self._src_row_bytes = self._row_bytes
             if self._staging is None:
                 self._alloc_buffers(torch.device("cuda", torch.cuda.current_device()))
             if not self._shards:
@@ -351,9 +587,108 @@ def _embedding_cls():
             self._source = ShardedRowSource(shards, self._row_bytes)
             self._shards = {}
             logger.info("PLE table %s served from %d checkpoint shards via the page cache "
-                        "(%.2f GiB, not allocated; staging %d tokens x %d heads)",
+                        "(%.2f GiB, not allocated; staging %d tokens x %d heads, lookahead=%s)",
                         self.prefix, len(shards), pos * self._row_bytes / 2**30,
-                        self._max_tokens, self._heads)
+                        self._max_tokens, self._heads, "on" if (_LOOKAHEAD and _HOST_UNIQUE) else "off")
+
+        def _sync_slot(self, slot: int) -> None:
+            if self._h2d_recorded[slot] and self._h2d_events[slot] is not None:
+                self._h2d_events[slot].synchronize()
+                self._h2d_recorded[slot] = False
+
+        def _upload_and_expand(self, slot: int, U: int, N: int, n_tokens: int,
+                               inverse_dev: torch.Tensor | None = None) -> None:
+            if inverse_dev is None:
+                inv_host = self._inv_host_pair[slot][:N]
+                inverse_dev = self._inv_dev[:N]
+                inverse_dev.copy_(inv_host, non_blocking=True)
+            rows_host = self._rows_host_pair[slot][:U]
+            if self._int8_sidecar:
+                rows_dev = self._rows_dev[:U]
+                rows_dev.copy_(rows_host, non_blocking=True)
+                if self._h2d_events[slot] is not None:
+                    self._h2d_events[slot].record()
+                    self._h2d_recorded[slot] = True
+                _ple_int8_gather_dequant_gpu(rows_dev, inverse_dev, self._staging[:n_tokens], self.embedding_dim)
+            else:
+                rows_dev = self._rows_dev[:U]
+                rows_dev.copy_(rows_host.view(torch.int64), non_blocking=True)
+                if self._h2d_events[slot] is not None:
+                    self._h2d_events[slot].record()
+                    self._h2d_recorded[slot] = True
+                torch.index_select(rows_dev, 0, inverse_dev, out=self._staging_words[:N])
+
+        def _discard_lookahead(self) -> None:
+            if self._la_pending is not None:
+                _, fut = self._la_pending
+                self._la_pending = None
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
+        def try_consume_lookahead(self, key: tuple, n_tokens: int) -> bool:
+            """If chunk `key` was pre-gathered in the background during the previous GPU step, stage it now."""
+            if self._la_pending is None:
+                return False
+            pend_key, fut = self._la_pending
+            self._la_pending = None
+            if pend_key != key:
+                self._la_misses += 1
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+                return False
+            slot, U, N = fut.result()
+            if N != n_tokens * self._heads:
+                self._la_misses += 1
+                return False
+            self._la_hits += 1
+            if self._la_hits == 1:
+                logger.info_once("PLE lookahead active: first overlapped prefill chunk hit (key=%s, U=%d)", key, U)
+            self._active_slot = slot
+            self._upload_and_expand(slot, U, N, n_tokens)
+            return True
+
+        def schedule_lookahead(
+            self,
+            key: tuple,
+            tokens_np: np.ndarray,
+            context_np: np.ndarray,
+            mult_np: np.ndarray,
+            sizes_np: np.ndarray,
+            offs_np: np.ndarray,
+            eos_token_id: int,
+            heads_per_ngram: int,
+        ) -> None:
+            """Launch background CPU hash + dedup + disk prefetch/gather for the next prefill chunk."""
+            if self._source is None or self._la_exec is None or len(self._rows_host_pair) < 2:
+                return
+            self._discard_lookahead()
+            next_slot = 1 - self._active_slot
+            # Copy small token/context slices now so background thread never touches live vLLM arrays.
+            toks = np.array(tokens_np, dtype=np.int64, copy=True)
+            ctx = np.array(context_np, dtype=np.int64, copy=True)
+
+            def _job() -> tuple[int, int, int]:
+                self._sync_slot(next_slot)
+                ids_2d = compute_ple_ngram_ids_cpu(
+                    toks, ctx, mult_np, sizes_np, offs_np, eos_token_id, heads_per_ngram
+                )
+                flat = ids_2d.reshape(-1)
+                N = int(flat.shape[0])
+                u_np, inv_np = np.unique(flat, return_inverse=True)
+                U = int(u_np.shape[0])
+                host_uids = self._uids_host_pair[next_slot][:U]
+                host_uids.numpy()[:] = u_np
+                inv_host = self._inv_host_pair[next_slot][:N]
+                inv_host.numpy()[:] = inv_np.reshape(-1)
+                rows_host = self._rows_host_pair[next_slot][:U]
+                self._source.gather_sorted(host_uids, rows_host, background=True)
+                return next_slot, U, N
+
+            self._la_pending = (key, self._la_exec.submit(_job))
 
         def stage_rows(self, ids: torch.Tensor) -> None:
             """Outside the graph: fill staging[:N] with the rows of ids (GPU int64 [N, heads])."""
@@ -362,31 +697,33 @@ def _embedding_cls():
                 return
             if n > self._max_tokens:
                 raise RuntimeError(f"PLE step of {n} tokens exceeds staging for {self._max_tokens}")
+            self._discard_lookahead()
+            slot = self._active_slot
+            self._sync_slot(slot)
+            N = ids.numel()
             if _HOST_UNIQUE:
                 # dedup on the CPU: torch.unique on the GPU loads ~37 MiB of sort code objects into VRAM that
                 # nothing else in a step needs (experiments/0030-vllm-main/qwen4_map.md, memory round 3)
-                N = ids.numel()
                 host_ids = self._ids_host[:N]
                 host_ids.copy_(ids.reshape(-1))  # blocking D2H; also retires last step's H2D copies
                 u_np, inv_np = np.unique(host_ids.numpy(), return_inverse=True)
                 U = u_np.shape[0]
-                host_uids = self._uids_host[:U]
+                host_uids = self._uids_host_pair[slot][:U]
                 host_uids.numpy()[:] = u_np
-                inv_host = self._inv_host[:N]
+                inv_host = self._inv_host_pair[slot][:N]
                 inv_host.numpy()[:] = inv_np.reshape(-1)
-                inverse = self._inv_dev[:N]
-                inverse.copy_(inv_host, non_blocking=True)
+                rows_host = self._rows_host_pair[slot][:U]
+                self._source.gather_sorted(host_uids, rows_host)
+                self._upload_and_expand(slot, U, N, n)
             else:
                 # torch.unique syncs the stream: the host waits for the previous step's sampled tokens
                 uids, inverse = torch.unique(ids.reshape(-1), sorted=True, return_inverse=True)
                 U = uids.numel()
-                host_uids = self._uids_host[:U]
+                host_uids = self._uids_host_pair[slot][:U]
                 host_uids.copy_(uids)  # blocking D2H; this sync also retires last step's H2D from _rows_host
-            rows_host = self._rows_host[:U]
-            self._source.gather_sorted(host_uids, rows_host)
-            rows_dev = self._rows_dev[:U]
-            rows_dev.copy_(rows_host.view(torch.int64), non_blocking=True)
-            torch.index_select(rows_dev, 0, inverse, out=self._staging_words[: n * self._heads])
+                rows_host = self._rows_host_pair[slot][:U]
+                self._source.gather_sorted(host_uids, rows_host)
+                self._upload_and_expand(slot, U, N, n, inverse_dev=inverse)
 
         def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
             # Runs inside captured graphs: a view of the fixed staging buffer, filled before replay
@@ -402,8 +739,51 @@ def _embedding_cls():
     return _EMB_CLS
 
 
-def _stage_step(staged, input_ids, query_start_loc, ngram_context) -> None:
-    """Compute this step's n-gram ids exactly as the forward will, then stage their rows."""
+def _module_cpu_hash_meta(module):
+    meta = getattr(module, "_exl3_ple_hash_meta", None)
+    if meta is None:
+        meta = (
+            module.layer_multipliers.detach().cpu().numpy().astype(np.int64, copy=True),
+            module.ngram_heads_vocab_sizes.detach().cpu().numpy().astype(np.int64, copy=True),
+            module.ngram_heads_offsets.detach().cpu().numpy().astype(np.int64, copy=True),
+            int(module.eos_token_id),
+            int(module.heads_per_ngram),
+        )
+        module._exl3_ple_hash_meta = meta
+    return meta
+
+
+def _prefill_slice_info(input_batch, req_states, n_input_ids: int):
+    """If this step is a single-request unpadded prefill chunk with UVA CPU token backing, return
+    `(req_id, req_idx, start, chunk_len, prefill_len, all_tokens_np)` else `None`."""
+    if not (_LOOKAHEAD and _HOST_UNIQUE):
+        return None
+    if getattr(input_batch, "num_reqs", 0) != 1 or getattr(input_batch, "num_draft_tokens", 0) != 0:
+        return None
+    is_pf = getattr(input_batch, "is_prefilling_np", None)
+    if is_pf is None or not bool(is_pf[0]):
+        return None
+    uva_buf = getattr(getattr(req_states, "all_token_ids", None), "_uva_buf", None)
+    if uva_buf is None:
+        return None
+    chunk_len = int(input_batch.num_scheduled_tokens[0])
+    if chunk_len <= 1 or chunk_len != n_input_ids:
+        return None
+    start = int(input_batch.num_computed_prefill_tokens_np[0])
+    prefill_len = int(input_batch.prefill_len_np[0])
+    if start + chunk_len > prefill_len:
+        return None
+    req_id = input_batch.req_ids[0]
+    req_idx = int(input_batch.idx_mapping_np[0])
+    return req_id, req_idx, start, chunk_len, prefill_len, uva_buf.np
+
+
+def _stage_step(staged, input_ids, query_start_loc, ngram_context,
+                input_batch=None, req_states=None) -> None:
+    """Compute this step's n-gram ids exactly as the forward will, then stage their rows.
+
+    For multi-chunk prefill, overlaps chunk i+1's CPU hash + dedup + NVMe/page-cache gather on a
+    background thread while chunk i runs on the GPU (`EXL3_PLE_LOOKAHEAD=1`)."""
     from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
     try:
         from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -411,18 +791,47 @@ def _stage_step(staged, input_ids, query_start_loc, ngram_context) -> None:
         import contextlib
         gpu_sync_allowed = contextlib.nullcontext
     input_ids = input_ids.reshape(-1)
-    n = input_ids.shape[0]
+    n = int(input_ids.shape[0])
+    pf = _prefill_slice_info(input_batch, req_states, n) if (input_batch is not None and req_states is not None) else None
+    cur_key = (pf[0], pf[2], pf[3]) if pf is not None else None
+    ctx_len = int(ngram_context.shape[1])
+
     with gpu_sync_allowed():
         for module, emb in staged:
-            ids = emb._ids_dev[:n]
-            # Same kernel and inputs as torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids in the forward
-            ple_ngram_ids(input_ids=input_ids, query_start_loc=query_start_loc, ngram_context=ngram_context,
-                          layer_multipliers=module.layer_multipliers,
-                          ngram_heads_vocab_sizes=module.ngram_heads_vocab_sizes,
-                          ngram_heads_offsets=module.ngram_heads_offsets,
-                          eos_token_id=module.eos_token_id, heads_per_ngram=module.heads_per_ngram,
-                          output=ids)
-            emb.stage_rows(ids)
+            hit = cur_key is not None and emb.try_consume_lookahead(cur_key, n)
+            if not hit:
+                ids = emb._ids_dev[:n]
+                # Same kernel and inputs as torch.ops.vllm.qwen4_exp_amd_ple_ngram_ids in the forward
+                ple_ngram_ids(input_ids=input_ids, query_start_loc=query_start_loc, ngram_context=ngram_context,
+                              layer_multipliers=module.layer_multipliers,
+                              ngram_heads_vocab_sizes=module.ngram_heads_vocab_sizes,
+                              ngram_heads_offsets=module.ngram_heads_offsets,
+                              eos_token_id=module.eos_token_id, heads_per_ngram=module.heads_per_ngram,
+                              output=ids)
+                emb.stage_rows(ids)
+
+            # Schedule chunk i+1 asynchronously while the GPU executes chunk i.
+            # Safe on chunk 0 because the miss path above ran a blocking D2H copy that retired
+            # `req_states.all_token_ids.apply_write()`, and immutable thereafter for the prompt.
+            if pf is not None and ctx_len > 0:
+                req_id, req_idx, start, chunk_len, prefill_len, all_toks_np = pf
+                next_start = start + chunk_len
+                if next_start < prefill_len:
+                    next_len = min(chunk_len, emb._max_tokens, prefill_len - next_start)
+                    if next_len > 1:
+                        row = all_toks_np[req_idx]
+                        next_toks = row[next_start : next_start + next_len]
+                        mult_np, sizes_np, offs_np, eos_id, hpn = _module_cpu_hash_meta(module)
+                        ctx_arr = np.full(ctx_len, eos_id, dtype=np.int64)
+                        for j in range(ctx_len):
+                            pos = next_start - ctx_len + j
+                            if pos >= 0:
+                                ctx_arr[j] = int(row[pos])
+                        emb.schedule_lookahead(
+                            (req_id, next_start, next_len),
+                            next_toks, ctx_arr,
+                            mult_np, sizes_np, offs_np, eos_id, hpn,
+                        )
 
 
 def install() -> bool:
@@ -470,7 +879,7 @@ def install() -> bool:
         # Capture uses prepare_dummy_inputs; never sync on a capturing stream regardless
         if staged and not torch.cuda.is_current_stream_capturing():
             _stage_step(staged, input_batch.input_ids, model_inputs["query_start_loc"],
-                        model_inputs["ngram_context"])
+                        model_inputs["ngram_context"], input_batch=input_batch, req_states=req_states)
         return model_inputs
 
     ms_cls.__init__ = __init__
