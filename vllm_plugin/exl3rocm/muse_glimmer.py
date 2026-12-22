@@ -100,6 +100,8 @@ from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+
+from . import muse_fuse
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm.model_executor.models.interfaces import (
@@ -1657,30 +1659,63 @@ class MuseGlimmerAttention(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
+    def _fuse_gate(self, x: torch.Tensor) -> bool:
+        """2-16 rows and two unpadded EXL3 linears with one bit width and codebook (EXL3_MUSE_FUSE_GATE=0 turns it off)."""
+        if not 1 < x.shape[0] <= 16:
+            return False
+        ok = getattr(self, "_exl3_fuse_gate", None)
+        if ok is None:
+            a, b = self.qkv_proj, self.output_gate_proj
+            ok = self._exl3_fuse_gate = (
+                os.environ.get("EXL3_MUSE_FUSE_GATE", "1") != "0"
+                and all(getattr(m, "exl3_n", None) and getattr(m, "exl3_out_n", None) is None for m in (a, b))
+                and len({*a.exl3_K, *b.exl3_K}) == 1
+                and (a.exl3_is_mcg, a.exl3_is_mul1) == (b.exl3_is_mcg, b.exl3_is_mul1)
+            )
+        return ok
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        gate = None
+        if self._fuse_gate(hidden_states):
+            # exl3rocm: the gate reads the same input as q, k and v: one launch for all four in decode and verify steps
+            from .ops import linear_groups_of
 
-        # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
+            qkvg = linear_groups_of((self.qkv_proj, self.output_gate_proj), hidden_states)
+            q, k, v, gate = qkvg.split([self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1)
+        else:
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
+        if muse_fuse.enabled(q) and positions.ndim == 1:  # exl3rocm: one kernel for everything in the else branch
+            q, k = muse_fuse.qk_norm_rope(
+                qkvg if gate is not None else qkv, self.num_heads, self.num_kv_heads, self.head_dim,
+                self.scale_query_by, self.qk_norm.variance_epsilon, self.rotary_emb, positions
+            )
+        else:
+            # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
+            q = q.reshape(-1, self.head_dim)
+            q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
+            k = k.reshape(-1, self.head_dim)
+            k = self.qk_norm(k).reshape(-1, self.kv_size)
+            q = q.to(v.dtype)
+            k = k.to(v.dtype)
+
+            if self.rotary_emb is not None:
+                q, k = self.rotary_emb(positions, q, k)
 
         attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
-        attn_output = torch.sigmoid(gate) * attn_output
+        if gate is None:
+            gate, _ = self.output_gate_proj(hidden_states)
+        if muse_fuse.enabled(gate) and muse_fuse.enabled(attn_output):
+            attn_output = muse_fuse.gate_mul(gate, attn_output)
+        else:
+            attn_output = torch.sigmoid(gate) * attn_output
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -1720,6 +1755,7 @@ class MuseGlimmerDecoderLayer(nn.Module):
         self.post_feedforward_layernorm = GemmaRMSNorm(
             config.hidden_size, eps=config.post_norm_eps
         )
+        self.next_input_layernorm = ()  # exl3rocm: (next layer's input_layernorm,), a tuple so it is not a submodule
 
     def forward(
         self,
@@ -1727,6 +1763,22 @@ class MuseGlimmerDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if muse_fuse.enabled(hidden_states):
+            # exl3rocm: each post-norm + add + next pre-norm in one kernel. `residual` carries this layer's normalized
+            # input, computed by the previous layer (None for the first one).
+            if residual is None:
+                residual = self.input_layernorm(hidden_states)
+            x = self.self_attn(positions=positions, hidden_states=residual)
+            hidden_states, x = muse_fuse.sandwich_norm(
+                x, hidden_states, self.post_attention_layernorm, self.pre_feedforward_layernorm
+            )
+            x = self.mlp(x)
+            if self.next_input_layernorm:
+                return muse_fuse.sandwich_norm(
+                    x, hidden_states, self.post_feedforward_layernorm, self.next_input_layernorm[0]
+                )
+            return hidden_states + self.post_feedforward_layernorm(x), None
+
         # Gemma2-style sandwich, replicated explicitly (matches HF MuseGlimmer).
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1771,6 +1823,8 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             ),
             prefix=f"{prefix}.layers",
         )
+        for a, b in zip(self.layers[self.start_layer : self.end_layer], self.layers[self.start_layer + 1 : self.end_layer]):
+            a.next_input_layernorm = (b.input_layernorm,)
         # Final norm: weight-as-scale, no offset.
         self.norm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, dtype=torch.float32

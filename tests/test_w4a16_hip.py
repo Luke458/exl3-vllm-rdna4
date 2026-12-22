@@ -24,14 +24,25 @@ DFLASH2_SHAPES = [
     ("conv", 512, 2048),
     ("kv_sel", 256, 2048),
     ("fused_kv", 2560, 2048),
+    ("muse_gate", 19968, 6656),
+    ("muse_down", 6656, 19968),
+    ("muse_kv", 1024, 6656),
 ]
+
+
+def test_w4a16_python_dequant_matches_tiled_layout():
+    w = torch.randn(48, 192) * 0.04
+    wq, sz = w4a16_linear.quantize_w4a16_g64(w.half())
+    d = w4a16_linear.dequantize_w4a16_g64(wq, sz)
+    assert (d.float() - w).abs().max() < 0.6 * (w.max() - w.min()) / 15
+    half = w4a16_linear.dequantize_w4a16_g64(wq[16:48], sz[16:48])
+    assert torch.equal(half, d[16:48])
 
 
 def test_w4a16_g64_hip_parity_and_graph_capture():
     if not torch.cuda.is_available() or not torch.version.hip:
         pytest.skip("ROCm GPU required")
     assert w4a16_linear.load_hip_w4a16(verbose=False)
-    w4a16_linear.reserve_splitk_ws("cuda")
 
     g = torch.Generator(device="cuda").manual_seed(20261224)
     for name, N, K in DFLASH2_SHAPES:
@@ -54,7 +65,7 @@ def test_w4a16_g64_hip_parity_and_graph_capture():
                 tol = max(5e-3, 3e-3 * ref.float().abs().max().item())
                 assert diff <= tol and rel <= 1e-3, f"{name} M={M} bias={b is not None}: max diff {diff} (tol {tol:.4f}), rel {rel:.5f}"
 
-    # 500x HIP graph stress test on Split-K (N=256) and non-Split-K (N=2048)
+    # 500x HIP graph stress test
     w256 = (torch.randn((256, 2048), generator=g, device="cuda", dtype=torch.float16) * 0.04).contiguous()
     wq256, sz256 = w4a16_linear.quantize_w4a16_g64(w256)
     x6 = torch.randn((6, 2048), generator=g, device="cuda", dtype=torch.float16)
@@ -67,13 +78,10 @@ def test_w4a16_g64_hip_parity_and_graph_capture():
         graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(y_g.view(torch.int16), y_e.view(torch.int16))
-    _, ctr = w4a16_linear.reserve_splitk_ws("cuda")
-    assert ctr.sum().item() == 0
 
 
 if __name__ == "__main__":
     assert w4a16_linear.load_hip_w4a16(verbose=True)
-    w4a16_linear.reserve_splitk_ws("cuda")
     w8a16_linear.reserve_splitk_ws("cuda", 16 * 16 * 12288)
 
     # Build a full 5-layer DFlash2 drafter (32 linears + _fused_kv_weight = 521 MiB fp16 -> 265 MiB INT8 -> 147 MiB INT4)

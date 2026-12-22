@@ -340,6 +340,15 @@ def _(x, trellis, suh, svh, K, mcg, mul1, ptrs_trellis=None, ptrs_suh=None, ptrs
     return x.new_empty((*x.shape[:-1], sum(s.shape[0] for s in svh)), dtype=torch.float16)
 
 
+def linear_groups_of(layers, x: torch.Tensor) -> torch.Tensor:
+    """Several Exl3LinearMethod layers applied to one input, outputs concatenated: one launch per 4 groups."""
+    ls = [(m, i) for m in layers for i in range(len(m.exl3_n))]
+    return torch.ops.exl3rocm.linear_groups(
+        x, [getattr(m, f"exl3_trellis_{i}") for m, i in ls], [getattr(m, f"exl3_suh_{i}") for m, i in ls],
+        [getattr(m, f"exl3_svh_{i}") for m, i in ls], [m.exl3_K[i] for m, i in ls],
+        layers[0].exl3_is_mcg, layers[0].exl3_is_mul1)
+
+
 @torch.library.custom_op("exl3rocm::fp8_embedding", mutates_args=())
 def fp8_embedding(weight: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     """Row gather from a float8_e4m3fn table, cast to fp16. Opaque on purpose: Inductor

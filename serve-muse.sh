@@ -10,8 +10,8 @@
 #   vision-dflash-256k   256k     int4 + host RAM offload         N=7      up to 4, ~1 MP each
 #   vision-dflash-128k   128k     int4 + host RAM offload         N=7      up to 4, ~1 MP each (~320 MiB less VRAM)
 #
-# Speed: 41 tok/s plain; with the drafter 74 tok/s on mixed prompts (needs kernel patch 0015), 53 on prose; prefill 1.6k tok/s.
-# VRAM of the server itself: vision-dflash-256k peaks at 14,394 MiB, so keep the desktop under ~1.3 GiB.
+# Speed: 42 tok/s plain; with the drafter 104 tok/s on mixed prompts (needs kernel patch 0016), 64 on prose; prefill 1.6k tok/s.
+# VRAM of the server itself: vision-dflash-256k peaks at 14,290 MiB, so keep the desktop under ~1.3 GiB.
 # NLL over 32k tokens: fp16 1.633, fp8 1.636, int4 1.637. Offload brings a conversation that left the GPU cache back
 # from RAM instead of prefilling it again (12k tokens: 0.3 s instead of 7.4 s); the active conversation stays in VRAM.
 #
@@ -30,11 +30,12 @@ DFLASH_DIR=${DFLASH_DIR:-$HOME/models/muse-glimmer-1.5-30b-dflash2}
 PROFILE=${1:-128k}; [ $# -gt 0 ] && shift
 # KV: 13 KiB/token fp16 (13 full-attention layers) plus a fixed part for the 39 sliding-window layers
 SPEC=(); MNBT=2048; export EXL3_TEXT_ONLY=1
+# drafter: score the full vocabulary (640 of 1,580 blocks lost 4% speed through fewer accepted drafts), all linears in int4
+export EXL3_DRAFT_VOCAB_BLOCKS=${EXL3_DRAFT_VOCAB_BLOCKS:-0} EXL3_DFLASH_INT4_KEEP_FC=${EXL3_DFLASH_INT4_KEEP_FC:-0}
 case "$PROFILE" in
   dflash-128k) LEN=131072; KV_BYTES=$((1152 * 1048576)); KV_DTYPE=fp8; MNBT=1024
     [ -d "$DFLASH_DIR" ] || { echo "drafter not found: $DFLASH_DIR" >&2; exit 1; }
-    export EXL3_DRAFT_VOCAB_TAIL_BLOCKS=17   # keep Muse's chat tokens (ids from 200000) draftable
-    # fork patch 0015 makes a verify step nearly flat in rows: N=3/5/7/10 = 64.2/69.8/74.5/72.6 tok/s (41 without drafter)
+    # a verify step is nearly flat in rows (fork patch 0015): N=6 to 15 are within ~2%
     SPEC=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DFLASH_DIR\",\"num_speculative_tokens\":${SPEC_N:-7},\"kv_cache_dtype\":\"fp8\"}") ;;
   dflash-256k|vision-dflash-128k|vision-dflash-256k|vision-256k)
     # Meta's KV scheme: 4-bit on the 13 global layers, fp16 on the sliding-window layers (int4 NLL = fp8 NLL here).
@@ -53,7 +54,6 @@ case "$PROFILE" in
     if [[ $PROFILE == *dflash* ]]; then
       KV_BYTES=$((1168 * 1048576))   # smallest pool that holds 262,144 tokens with the drafter's window in fp8
       [ -d "$DFLASH_DIR" ] || { echo "drafter not found: $DFLASH_DIR" >&2; exit 1; }
-      export EXL3_DRAFT_VOCAB_TAIL_BLOCKS=17
       SPEC+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DFLASH_DIR\",\"num_speculative_tokens\":${SPEC_N:-7},\"kv_cache_dtype\":\"fp8\"}")
     fi
     # for a busy desktop: half the context, ~320 MiB less

@@ -5,7 +5,7 @@ A dense 30B model with image input, served from a 3.0 bpw EXL3 quant on a 16 GB 
 
 ## Quickstart
 
-Clone and build first ([main README](../../README.md#quickstart)). If you built before kernel patch `0015`, rebuild: the
+Clone and build first ([main README](../../README.md#quickstart)). If you built before kernel patch `0016`, rebuild: the
 drafter profiles are tuned for it.
 
 ```bash
@@ -30,10 +30,10 @@ The model name in the API is `muse-glimmer-30b`. Reasoning, tool calls and `imag
 |---|---:|---|:---:|:---:|---:|
 | `128k` (default) | 128k | fp16 | - | - | |
 | `256k` | 256k | fp8 | - | - | |
-| `dflash-128k` | 128k | fp8 | yes | - | 13,836 MiB |
+| `dflash-128k` | 128k | fp8 | yes | - | 13,721 MiB |
 | `dflash-256k` | 256k | int4 + RAM offload | yes | - | 14,074 MiB |
 | `vision-256k` | 256k | int4 + RAM offload | - | yes | |
-| **`vision-dflash-256k`** | 256k | int4 + RAM offload | yes | yes | 14,394 MiB |
+| **`vision-dflash-256k`** | 256k | int4 + RAM offload | yes | yes | 14,290 MiB |
 | `vision-dflash-128k` | 128k | int4 + RAM offload | yes | yes | ~320 MiB below the 256k one |
 
 Peaks are the server process's own memory in test runs (2026-12-22); blank means not measured this way. With
@@ -42,17 +42,20 @@ Extra arguments go to `vllm serve`; `SPEC_N` sets the draft length and `KV_OFFLO
 
 ## Speed
 
-Measured 2026-12-22 on an RX 9070 XT, offline (without the HTTP server), greedy, 200 tokens per prompt:
+Measured 2026-12-22 on an RX 9070 XT through the server (`vllm_plugin/tools/serve_bench.py`: four greedy prompts, 256 tokens,
+median of 3), with kernel patches up to `0016`:
 
-| | tok/s |
-|---|---:|
-| Without drafter | 41 |
-| With drafter, average of 6 prompts | **74** |
-| math / code / SQL | 95 / 89 / 85 |
-| list / explanation / prose | 75 / 65 / 53 |
+| Profile | Average | Code | Math | Prose | SQL | Step | Tokens/step |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`vision-dflash-256k`** | **104.4 tok/s** | 116.8 | 134.6 | 63.5 | 102.8 | 31.2 ms | 3.12 |
+| `vision-256k` (no drafter) | 42.3 tok/s | 42.3 | 42.3 | 42.3 | 42.3 | | 1 |
 
-Draft length `N` = 3 / 5 / 7 / 10 gives 64.2 / 69.8 / **74.5** / 72.6 tok/s. Before kernel patch `0015` the best was about
-52 (`N=3`), because checking 8 rows cost about 2.5x one row; now it costs about 1.1-1.2x.
+Over 16 other prompts (200 tokens each) the drafter profile averages 88 tok/s. Draft lengths from 6 to 15 are within about 2%
+of each other there, so `SPEC_N=7` stays the default.
+
+**What limits it:** during decode the GPU is always busy and draws 329 W of its 330 W limit, which holds the clock at 2.8 GHz
+instead of 3.3. Three quarters of a step is the 3-bit weight decoding. More speed needs fewer instructions per weight, a
+better drafter or a higher power limit, not more memory bandwidth.
 
 Prefill runs at about 1,600 tok/s with the drafter loaded (19k-token prompt). A 191k-token prompt was answered in 162 s with
 the hidden code recalled. A completely full 256k prompt has not been tested.
@@ -64,7 +67,8 @@ the hidden code recalled. A completely full 256k prompt has not been tested.
 - **RAM offload:** a conversation pushed out of the GPU cache comes back from RAM instead of being read again (12k tokens:
   0.33 s instead of 7.3 s). The active conversation always stays in VRAM.
 - **Embedding table** (2.5 GiB) and **vision weights** (1.3 GiB) live in host RAM; vision blocks are streamed per image.
-- **Drafter:** INT4 weights (one layer INT8) and fp8 KV, with no measurable loss of accepted drafts from the fp8 KV.
+- **Drafter:** INT4 weights and fp8 KV, with no measurable loss of accepted drafts from the fp8 KV. It scores the full
+  vocabulary: limiting it to 640 of about 1,580 blocks cost 4% of the speed.
 - **Prefill** rebuilds weights in a 63 MiB buffer (253 MiB before) and computes the MLP in column slices.
 
 ## Limits

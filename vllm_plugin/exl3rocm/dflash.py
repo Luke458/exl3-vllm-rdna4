@@ -409,8 +409,6 @@ def _quantize_dflash_drafter(model) -> None:
     if n_mod4 == 0 and n_mod8 == 0:
         return
     if dev is not None:
-        if n_mod4 > 0:
-            w4a16_linear.reserve_splitk_ws(dev)
         if max_ws8 > 0:
             w8a16_linear.reserve_splitk_ws(dev, max_ws8)
     inner._exl3_dflash_int8 = True

@@ -3,9 +3,8 @@
 Serve **Qwen4-35B-A3B** on one **AMD Radeon RX 9070 XT (gfx1201, 16 GB)** that also drives a desktop: an
 OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. With native
 gfx1201 HIP WMMA fusions, fused DFlash2 Triton KV kernels, Octave `sparse_wmma` early-exit, and a `W4A16-g64`
-INT4 DFlash2 drafter, served 256k decode averages **282 tok/s** on Unbound v2.0 (`2.99 bpw` Option A w/ `incoai`
-DFlash2 `N=6`: **387 tok/s** math, **316 tok/s** SQL, **13.91 ms/step**, **-66 MiB VRAM** vs MTP-3) and
-**273 tok/s** on v1.1 (`2.92 bpw`, **13.51 ms/step**); baked-in MTP-3 averages **248–251 tok/s** (**12.2–12.6 ms/step**)
+INT4 DFlash2 drafter, served 256k decode averages about **300 tok/s** on Unbound v2.0 (`2.99 bpw`, DFlash2 `N=6`,
+**12.9–13.1 ms/step**); baked-in MTP-3 averages **250 tok/s** (**12.2 ms/step**)
 with no extra drafter, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
 
 Launcher: `serve-qwen4.sh`. Per-kernel notes and history: [docs/QWEN4.md](../QWEN4.md).
@@ -19,8 +18,15 @@ vLLM `7f302bd`, Unbound v2.0 (`2.99 bpw` Option A, `7 bpw` shared, `8 bpw` QSA i
 sidecar) and v1.1 (`2.92 bpw`), Octave KV cache (`octave_k3v4`). All profiles below serve the full 262,144-token
 context with attention K/V in pinned host RAM and prefix caching.
 
-Kernel patch `0015` came after these tables: offline, DFlash2 `N=6` went from 185.9 to 200–203 tok/s with the same
-VRAM. The served numbers below have not been re-measured with it.
+**Current numbers** (2026-12-22, v2.0 checkpoint, kernel patches up to `0016`, `vllm_plugin/tools/serve_bench.py`: four fixed
+greedy prompts, 256 tokens, median of 3). The tables further down are older and used other prompts, so compare within a
+table only.
+
+| Profile | Drafter | Average | Step | Server VRAM |
+|---|---|---:|---:|---:|
+| **`vision-dflash2-n6-256k-host`** | incoai DFlash2 `N=6` | **300–304 tok/s** | 12.9–13.1 ms | 14,447 MiB |
+| `vision-dflash2-n6-256k-host` | RadixArk DFlash2 `N=6` | 300 tok/s | 12.8 ms | 14,447 MiB |
+| `vision-mtp3-256k-host` | baked-in MTP-3 | 250 tok/s | 12.2 ms | 14,517 MiB |
 
 **Served 256k decode** (measured 2026-12-22 through the HTTP server: 4 greedy 256-token prompts — code, math,
 prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full 137k–256k + vision margin under
@@ -114,8 +120,8 @@ Optional downloads:
     ~/models/qwen4-mtp-head/mtp3.safetensors ~/models/qwen4-35b-a3b-exl3-16gb
   ```
 - **DFlash2 drafter** for the `*dflash2*` profiles. The launcher looks in `~/models/qwen4-35b-a3b-dflash2`. On the v2.0
-  checkpoint the [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) drafter averaged 282 tok/s and
-  [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)'s 247:
+  checkpoint the [incoai](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) and
+  [RadixArk](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafters are equally fast (about 300 tok/s):
 
   ```bash
   uvx --from huggingface_hub hf download incoai/Qwen4-35B-A3B-DFlash2 --local-dir ~/models/qwen4-35b-a3b-dflash2
