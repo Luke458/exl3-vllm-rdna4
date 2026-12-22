@@ -522,7 +522,7 @@ class Exl3LinearMethod(LinearMethodBase):
         from .ops import reserve_mr_counters, reserve_weight_buffer
         k = layer.exl3_trellis_0.shape[0] * 16
         dev = layer.exl3_trellis_0.device
-        reserve_weight_buffer(dev, max(k * min(n, ops_slice_n()) for n in layer.exl3_n))
+        reserve_weight_buffer(dev, max(k * min(n, ops_slice_n(k)) for n in layer.exl3_n))
         reserve_mr_counters(dev)
         # grouped M=1 path (exl3_mgemm) for modules whose groups share K and width (gate/up)
         layer.exl3_mgemm_ptrs = None
@@ -943,9 +943,9 @@ def _install_qwen4_drafter_hooks():
     VocabParallelEmbedding.__init__ = __init__
 
 
-def ops_slice_n() -> int:
-    from .ops import RECON_SLICE_N
-    return RECON_SLICE_N
+def ops_slice_n(k) -> int:
+    from .ops import recon_slice_n
+    return recon_slice_n(k)
 
 
 def _install_debug_module_sync():

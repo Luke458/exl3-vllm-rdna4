@@ -27,8 +27,10 @@ not beat MTP-1 overall (faster on code, slower on prose), so no serve profile us
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
+import inspect
 import logging
 import os
 
@@ -421,12 +423,25 @@ def _quantize_dflash_drafter(model) -> None:
     )
 
 
+_FUSED_KV_DTYPES = ("auto", "float16", "bfloat16", "fp8")  # fp8 = cast without scales, as vLLM's own fp8 KV
+
+
+def _typed_kv(attn):
+    """The layer's kv_cache as the Triton kernels store it: fp8 caches are allocated as bytes."""
+    c = attn.kv_cache
+    if attn.kv_cache_dtype != "fp8":
+        return c
+    from vllm.platforms import current_platform
+
+    return c.view(current_platform.fp8_dtype())
+
+
 def _kv_cache_layout(attn) -> tuple[int, int, int, int, int] | None:
     """Return ``(page_size, block_stride, head_stride, token_stride, kv_stride)`` for supported
     unquantized 4D paged KV caches (``TRITON_ATTN`` and ``ROCM_SEGMENTED_ATTN``), else None."""
     import torch
 
-    if getattr(attn, "kv_cache_dtype", "auto") not in ("auto", "float16", "bfloat16"):
+    if getattr(attn, "kv_cache_dtype", "auto") not in _FUSED_KV_DTYPES:
         return None
     if getattr(attn, "kv_sharing_target_layer_name", None) is not None:
         return None
@@ -460,6 +475,13 @@ def _get_dflash_triton_kernels():
     if _dflash_triton_kernels is None:
         import triton
         import triton.language as tl
+
+        @triton.jit
+        def _to_kv(x, ref_ptr):
+            # fp8 e4m3 has no infinity: out-of-range casts would store NaN
+            if ref_ptr.dtype.element_ty.is_fp8():
+                x = tl.clamp(x.to(tl.float32), -448.0, 448.0)
+            return x.to(ref_ptr.dtype.element_ty)
 
         @triton.jit(do_not_specialize=["ROWS", "NUM_SLOTS", "SLOT_LAYER_STRIDE", "BLOCK_STRIDE", "HEAD_STRIDE", "TOKEN_STRIDE", "KV_STRIDE"])
         def _dflash_context_kv_kernel(
@@ -517,12 +539,12 @@ def _get_dflash_triton_kernels():
             pos = tl.load(pos_ptr + r, mask=valid, other=0).to(tl.int64)
             cos = tl.load(rope_ptr + pos[:, None] * DIM + c[None, :], mask=m, other=1.0).to(tl.float32)
             sin = tl.load(rope_ptr + pos[:, None] * DIM + HALF + c[None, :], mask=m, other=0.0).to(tl.float32)
-            rk1 = (k1 * cos - k2 * sin).to(cache_ref_ptr.dtype.element_ty)
-            rk2 = (k2 * cos + k1 * sin).to(cache_ref_ptr.dtype.element_ty)
+            rk1 = _to_kv(k1 * cos - k2 * sin, cache_ref_ptr)
+            rk2 = _to_kv(k2 * cos + k1 * sin, cache_ref_ptr)
 
             base_v = base_k + HEADS * DIM
-            v1 = tl.load(kv_ptr + base_v + c[None, :], mask=m, other=0.0).to(cache_ref_ptr.dtype.element_ty)
-            v2 = tl.load(kv_ptr + base_v + HALF + c[None, :], mask=m, other=0.0).to(cache_ref_ptr.dtype.element_ty)
+            v1 = _to_kv(tl.load(kv_ptr + base_v + c[None, :], mask=m, other=0.0), cache_ref_ptr)
+            v2 = _to_kv(tl.load(kv_ptr + base_v + HALF + c[None, :], mask=m, other=0.0), cache_ref_ptr)
 
             cache = tl.load(cache_ptrs + layer).to(tl.pointer_type(cache_ref_ptr.dtype.element_ty))
             dst = (
@@ -600,10 +622,10 @@ def _get_dflash_triton_kernels():
                 w2 = tl.load(k_norm_ptr + HALF + c).to(tl.float32)
                 n1 = (k1 * rrms * w1).to(qkv_ptr.dtype.element_ty).to(tl.float32)
                 n2 = (k2 * rrms * w2).to(qkv_ptr.dtype.element_ty).to(tl.float32)
-                rk1 = (n1 * cos - n2 * sin).to(cache_ptr.dtype.element_ty)
-                rk2 = (n2 * cos + n1 * sin).to(cache_ptr.dtype.element_ty)
-                v1 = tl.load(qkv_ptr + v_src + c).to(cache_ptr.dtype.element_ty)
-                v2 = tl.load(qkv_ptr + v_src + HALF + c).to(cache_ptr.dtype.element_ty)
+                rk1 = _to_kv(n1 * cos - n2 * sin, cache_ptr)
+                rk2 = _to_kv(n2 * cos + n1 * sin, cache_ptr)
+                v1 = _to_kv(tl.load(qkv_ptr + v_src + c), cache_ptr)
+                v2 = _to_kv(tl.load(qkv_ptr + v_src + HALF + c), cache_ptr)
                 dst = (
                     (slot // PAGE) * BLOCK_STRIDE
                     + (slot % PAGE) * TOKEN_STRIDE
@@ -658,6 +680,7 @@ def _register_dflash_qknorm_op():
             page, bs, hs, ts, kvs = 1, nkv * 2 * hd, 2 * hd, 2 * hd, hd
         else:
             page, bs, hs, ts, kvs = layout
+            kv_cache = _typed_kv(layer)
         _, _, qk_kernel = _get_dflash_triton_kernels()
         qk_kernel[(M, nh + nkv)](
             qkv, q_norm_w, k_norm_w, cos_sin_cache, positions, slot_mapping, kv_cache, q_out,
@@ -797,7 +820,7 @@ def _patch_dflash_context_kv() -> None:
                             context_positions,
                             self._rope_cos_sin_cache,
                             self._exl3_ctx_cache_ptrs,
-                            attns[0].kv_cache,
+                            _typed_kv(attns[0]),
                             slots,
                             num_ctx,
                             int(slots.numel()),
@@ -834,7 +857,7 @@ def _patch_dflash_context_kv() -> None:
                 ok = (
                     bname in ("TRITON_ATTN", "ROCM_SEGMENTED_ATTN")
                     and not self.attn.attn_backend.forward_includes_kv_cache_update
-                    and self.attn.kv_cache_dtype in ("auto", "float16", "bfloat16")
+                    and self.attn.kv_cache_dtype in _FUSED_KV_DTYPES
                     and self.attn.kv_sharing_target_layer_name is None
                     and getattr(self.attn.impl, "dcp_world_size", 1) == 1
                     and self.v_scale is None
@@ -958,6 +981,33 @@ def _patch_dflash_swa_page_fit() -> None:
 
     get_kv_cache_config._exl3_swa_fit = True
     cls.get_kv_cache_config = get_kv_cache_config
+
+
+def _patch_draft_kv_dtype() -> None:
+    """``--speculative-config '{"kv_cache_dtype": ...}'`` names the drafter's KV format, but a drafter whose layers all have
+    a sliding window still inherited the target's ``--kv-cache-dtype-skip-layers sliding_window`` and stayed fp16. Drop the
+    target's skip list for the drafter when its format is set explicitly."""
+    from vllm.config import get_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Attention as cls
+
+    orig = cls.__init__
+    if getattr(orig, "_exl3_draft_kv", False):
+        return
+    sig = inspect.signature(orig)
+
+    @functools.wraps(orig)
+    def __init__(self, *args, **kwargs):
+        ba = sig.bind(self, *args, **kwargs)
+        cc = ba.arguments.get("cache_config")
+        spec = get_current_vllm_config().speculative_config
+        if cc is not None and cc.kv_cache_dtype_skip_layers and spec is not None and spec.kv_cache_dtype is not None:
+            cc = copy.copy(cc)
+            cc.kv_cache_dtype_skip_layers = []
+            ba.arguments["cache_config"] = cc
+        orig(*ba.args, **ba.kwargs)
+
+    __init__._exl3_draft_kv = True
+    cls.__init__ = __init__
 
 
 def _keep_offload_window(cfg, vllm_config):
@@ -1184,6 +1234,7 @@ def install() -> None:
     _patch_dflash_swa_page_fit()
     _patch_dflash_ctx_limit_slot()
     _patch_draft_window_shared_page()
+    _patch_draft_kv_dtype()
     _patch_offload_store_mask()
     for cls in (m.Qwen4ExpForCausalLM, m.Qwen4ExpForConditionalGeneration):
         if getattr(cls.forward, "_exl3_dflash", False):

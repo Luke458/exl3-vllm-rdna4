@@ -22,6 +22,14 @@ GEMM_MAX_ROWS = int(os.environ.get("EXL3_GEMM_MAX_ROWS", "1"))
 # widest Qwen4 non-lm_head layer is 8192 (q_proj / in_proj_qkv / ple.kv_proj -> 32 MiB shared recon buffer
 # instead of 68 MiB at 17408; lm_head slices at 8192 only on M > 16 calls like prompt_logprobs).
 RECON_SLICE_N = int(os.environ.get("EXL3_RECON_SLICE_N", "8192"))
+# and at most this many fp16 weights per slice: Muse Glimmer's down_proj (19968 x 6656) otherwise held a 253 MiB buffer.
+# 19968 x 1664 = 63 MiB = 6656 x 4992 (4 slices of its gate / up / down); above every Qwen4 slice, which stays as it was.
+RECON_MAX_ELEMS = int(os.environ.get("EXL3_RECON_MAX_ELEMS", str(19968 * 1664)))
+
+
+def recon_slice_n(k: int) -> int:
+    """Output columns rebuilt at once for a layer with k inputs (a multiple of 128)."""
+    return min(RECON_SLICE_N, max(128, RECON_MAX_ELEMS // k // 128 * 128))
 # rows 2..MR_MAX use the multi-row GEMV when the extension has it (patch 0002)
 MR_MAX = int(os.environ.get("EXL3_MR_MAX", "16"))
 # rows 2..ROWWISE_MAX the multi-row GEMV cannot take (it is mul1-only: mcg checkpoints such as
@@ -66,6 +74,22 @@ def _gemv_groups_ok(E, k, widths, K, mcg, mul1):
 
 def _has_mrf(E):
     return _MRF_ON and hasattr(E, "exl3_gemv_mr_fused")
+
+
+# rows MRW_MIN..16 use the WMMA multi-row GEMV (fork patch 0015, mcg only): one matrix instruction per trellis tile for
+# all rows, input rotated once per call instead of once per block. 8 rows cost ~1.1x one row (fused GEMV: 2.4x at 3 bpw).
+# Rows agree with the m=1 GEMV to fp16 rounding, not bitwise. EXL3_MRW=0 restores the fused GEMV.
+MRW_MIN = int(os.environ.get("EXL3_MRW_MIN", "3"))
+_MRW_ON = os.environ.get("EXL3_MRW", "1") != "0"
+
+
+def _mrw(E, x2, trellis, y, suh, svh, K, mcg, mul1):
+    """Run the WMMA multi-row GEMV for groups sharing K; False (nothing launched) when it does not apply."""
+    M, k = x2.shape
+    if not (_MRW_ON and MRW_MIN <= M <= 16 and mcg and hasattr(E, "exl3_gemv_mrw")):
+        return False
+    scratch = torch.empty(E.exl3_gemv_mrw_scratch(M, k, len(trellis)), dtype=torch.float16, device=x2.device)
+    return E.exl3_gemv_mrw(x2, trellis, y, suh, svh, K, mcg, mul1, reserve_mr_counters(x2.device), scratch)
 
 
 def _has_mrf_hetero(E):
@@ -113,6 +137,64 @@ def _weight_buffer(device, numel):
     return _wbuf[torch.device(device)][:numel]
 
 
+def _recon_mm(E, xh, trellis, n, n0, n1, out, K, mcg, mul1):
+    """out = xh @ W[:, n0:n1], the weight slice rebuilt in the shared buffer."""
+    k = xh.shape[-1]
+    w = _weight_buffer(xh.device, k * (n1 - n0)).view(k, n1 - n0)
+    if n0 == 0 and n1 == n:
+        E.reconstruct(w, trellis, K, mcg, mul1)
+    else:
+        E.reconstruct_slice(w, trellis, K, mcg, mul1, n0)
+    if _TORCH_HGEMM:
+        torch.mm(xh, w, out=out)
+    else:
+        E.hgemm_recon(xh, w, out)
+
+
+def _recon_linear(E, x2, trellis, y, suh, svh, K, mcg, mul1, inplace=False):
+    """Many rows (prefill): rebuild the fp16 weight slice by slice, then torch.mm. y: contiguous [M, n].
+    inplace: x2 may be overwritten (its rotation then needs no second buffer)."""
+    k, n = x2.shape[-1], svh.shape[0]
+    xh = x2 if inplace else torch.empty_like(x2)
+    E.had_r_128(x2, xh, suh, None, 1.0)
+    step = recon_slice_n(k)
+    for n0 in range(0, n, step):
+        n1 = min(n0 + step, n)
+        _recon_mm(E, xh, trellis, n, n0, n1, y if n1 - n0 == n else y[:, n0:n1], K, mcg, mul1)
+    E.had_r_128(y, y, None, svh, 1.0)
+
+
+def swiglu_prefill(x2, gate_up, down):
+    """down(silu(gate(x)) * up(x)) for many rows without ever holding gate and up whole: they are computed one column
+    slice at a time into the activation, which down then rotates in place. Each weight is still rebuilt once.
+    gate_up, down: Exl3LinearMethod layers. x2: contiguous fp16 [M > 16, k]."""
+    E = ext()
+    mcg, mul1 = gate_up.exl3_is_mcg, gate_up.exl3_is_mul1
+    M, k = x2.shape
+    n = gate_up.exl3_n[0]
+    act = torch.empty((M, n), dtype=torch.float16, device=x2.device)
+    xg, xu = torch.empty_like(x2), torch.empty_like(x2)
+    E.had_r_128(x2, xg, gate_up.exl3_suh_0, None, 1.0)
+    E.had_r_128(x2, xu, gate_up.exl3_suh_1, None, 1.0)
+    step = recon_slice_n(k)
+    for n0 in range(0, n, step):
+        n1 = min(n0 + step, n)
+        halves = []
+        for xh, tr, sv, K in ((xg, gate_up.exl3_trellis_0, gate_up.exl3_svh_0, gate_up.exl3_K[0]),
+                              (xu, gate_up.exl3_trellis_1, gate_up.exl3_svh_1, gate_up.exl3_K[1])):
+            o = torch.empty((M, n1 - n0), dtype=torch.float16, device=x2.device)
+            _recon_mm(E, xh, tr, n, n0, n1, o, K, mcg, mul1)
+            E.had_r_128(o, o, None, sv[n0:n1], 1.0)
+            halves.append(o)
+        torch.mul(torch.nn.functional.silu(halves[0], inplace=True), halves[1], out=act[:, n0:n1])
+        del halves, o
+    del xg, xu
+    y = torch.empty((M, down.exl3_n[0]), dtype=torch.float16, device=x2.device)
+    _recon_linear(E, act, down.exl3_trellis_0, y, down.exl3_suh_0, down.exl3_svh_0, down.exl3_K[0],
+                  down.exl3_is_mcg, down.exl3_is_mul1, inplace=True)
+    return y
+
+
 @torch.library.custom_op("exl3rocm::linear", mutates_args=())
 def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor,
                 K: int, mcg: bool, mul1: bool) -> torch.Tensor:
@@ -131,6 +213,8 @@ def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: 
     if M <= GEMM_MAX_ROWS:
         xh = torch.empty_like(x2)
         E.exl3_gemm(x2, trellis, y, suh, xh, svh, -1, mcg, mul1, 0)
+    elif _mrw(E, x2, [trellis], y, [suh], [svh], K, mcg, mul1):
+        pass
     elif M <= MRF_MAX and _has_mrf(E) and E.exl3_gemv_mr_fused(x2, [trellis], y, [suh], [svh], K, mcg, mul1, 1,
                                                                 reserve_mr_counters(x.device)):
         pass  # launched (returns False, launching nothing, for shapes it does not take)
@@ -142,21 +226,7 @@ def exl3_linear(x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: 
         for r in range(M):
             E.exl3_gemm(x2[r:r + 1], trellis, y[r:r + 1], suh, xh[r:r + 1], svh, -1, mcg, mul1, 0)
     else:
-        xh = torch.empty_like(x2)
-        E.had_r_128(x2, xh, suh, None, 1.0)
-        for n0 in range(0, n, RECON_SLICE_N):
-            n1 = min(n0 + RECON_SLICE_N, n)
-            w = _weight_buffer(x.device, k * (n1 - n0)).view(k, n1 - n0)
-            if n0 == 0 and n1 == n:
-                E.reconstruct(w, trellis, K, mcg, mul1)
-            else:
-                E.reconstruct_slice(w, trellis, K, mcg, mul1, n0)
-            out_slice = y if (n0, n1) == (0, n) else y[:, n0:n1]
-            if _TORCH_HGEMM:
-                torch.mm(xh, w, out=out_slice)
-            else:
-                E.hgemm_recon(xh, w, out_slice)
-        E.had_r_128(y, y, None, svh, 1.0)
+        _recon_linear(E, x2, trellis, y, suh, svh, K, mcg, mul1)
     return y.view(*x.shape[:-1], n)
 
 
@@ -224,8 +294,9 @@ def exl3_linear_groups(x: torch.Tensor, trellis: list[torch.Tensor], suh: list[t
             j = i + 1
             while j < ng and j - i < 4 and K[j] == K[i] and (hetero or widths[j] == widths[i]):
                 j += 1
-            ok = E.exl3_gemv_mr_fused(x2, list(trellis[i:j]), y[:, n0:], list(suh[i:j]), list(svh[i:j]), K[i],
-                                      mcg, mul1, bszm, counters)
+            ok = (_mrw(E, x2, list(trellis[i:j]), y[:, n0:], list(suh[i:j]), list(svh[i:j]), K[i], mcg, mul1)
+                  or E.exl3_gemv_mr_fused(x2, list(trellis[i:j]), y[:, n0:], list(suh[i:j]), list(svh[i:j]), K[i],
+                                          mcg, mul1, bszm, counters))
             assert ok, "exl3rocm: fused multi-row GEMV declined a supported shape"
             n0 += sum(widths[i:j])
             i = j

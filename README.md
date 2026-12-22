@@ -13,7 +13,7 @@ port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no w
 
 ## Benchmarks
 
-RX 9070 XT 16 GB: kernel patches `0001`–`0014` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
+RX 9070 XT 16 GB: kernel patches `0001`–`0015` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
 `EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`) + upstream vLLM backports (`EXL3_DFLASH_KV_FUSE=1`,
 `EXL3_OCTAVE_EARLY_EXIT=1`, `EXL3_DFLASH_SWA_PAGE_FIT=1`, `EXL3_GDN_PRUNE_SPILL=1`, `EXL3_UPSTREAM_FIXES=1`),
 vLLM `7f302bd`, Unbound v2.0 (`2.99 bpw` Option A, `7 bpw` shared, `8 bpw` QSA indexer, `19.37 GiB` INT8 PLE
@@ -132,7 +132,7 @@ ones. `./serve-qwen4.sh --list` prints the rest with their VRAM budgets: GPU-onl
 ## How it works
 
 - **EXL3 kernels for RDNA4** ([`vllm_plugin/patches/exl3-fork/`](vllm_plugin/patches/exl3-fork), patches
-  `0001`–`0014` on a pinned ROCm port of ExLlamaV3): trellis decode tuned to RDNA4's issue rate, multi-row GEMV for
+  `0001`–`0015` on a pinned ROCm port of ExLlamaV3): trellis decode tuned to RDNA4's issue rate, multi-row GEMV for
   speculative verify windows, and fused MoE kernels for single tokens, verify windows of up to 16 tokens, and
   whole prefill chunks (WMMA, exact fixed-point combine).
 - **Native gfx1201 HIP & Triton fusions** ([`vllm_plugin/exl3rocm/`](vllm_plugin/exl3rocm)): co-resident 64-WG HIP

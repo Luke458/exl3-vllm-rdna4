@@ -34,6 +34,7 @@ block attention, 2-D RoPE, pixel-shuffle downsampling, and the two-layer
 adapter/projection stack.
 """
 
+import os
 import bisect
 import itertools
 import math
@@ -887,11 +888,11 @@ class MuseGlimmerVisionAttention(nn.Module):
             self.head_dim,
         )
         query, key, value = qkv.unbind(1)
-        query, key = self.apply_rotary_emb(
-            torch.stack([query, key]).contiguous(),
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ).unbind(0)
+        # exl3rocm: in place, 512 patches at a time: the fp32 temporaries of both whole tensors hold ~160 MiB
+        for x in (query, key):
+            for i in range(0, x.shape[0], 512):
+                s = slice(i, i + 512)
+                x[s] = self.apply_rotary_emb(x[s], rotary_pos_emb_cos[s], rotary_pos_emb_sin[s])
         query = query.unsqueeze(0)
         key = key.unsqueeze(0)
         value = value.unsqueeze(0)
@@ -936,7 +937,18 @@ class MuseGlimmerVisionMLP(nn.Module):
             disable_tp=disable_tp,
         )
 
+    # exl3rocm: rows per pass. The 5.8x expansion of a 5120-patch image otherwise holds ~180 MiB, the server's VRAM peak.
+    ROWS = 1024
+
     def forward(self, hidden_states: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+        if hidden_states.shape[0] <= self.ROWS:
+            return self._forward(hidden_states, scale)
+        out = torch.empty_like(hidden_states)
+        for i in range(0, hidden_states.shape[0], self.ROWS):
+            out[i : i + self.ROWS] = self._forward(hidden_states[i : i + self.ROWS], scale)
+        return out
+
+    def _forward(self, hidden_states: torch.Tensor, scale: float) -> torch.Tensor:
         hidden_states, _ = self.c_fc(hidden_states)
         hidden_states = F.gelu(hidden_states)
         if scale == 1.0:
@@ -1523,7 +1535,31 @@ class MuseGlimmerMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
 
+    def _slices(self) -> bool:
+        """Whether both projections are plain EXL3 modules that exl3rocm's sliced prefill can take."""
+        gu, d = self.gate_up_proj, self.down_proj
+        n = getattr(gu, "exl3_n", None)
+        dn = getattr(d, "exl3_n", None)
+        return bool(
+            n and dn and len(n) == 2 and n[0] == n[1] and len(dn) == 1
+            and getattr(gu, "exl3_out_n", None) is None and getattr(d, "exl3_out_n", None) is None
+            and d.exl3_trellis_0.shape[0] * 16 == n[0]
+            and gu.bias is None and d.bias is None
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # exl3rocm: gate_up, its groups' outputs and the activation of 1024 prefill rows held 156 MiB (the VRAM peak)
+        if x.dim() == 2 and x.shape[0] > 16 and x.dtype == torch.float16 and x.is_contiguous():
+            ok = self.__dict__.get("_exl3_slices")
+            if ok is None:
+                ok = self.__dict__["_exl3_slices"] = self._slices()
+            if ok:
+                from .ops import swiglu_prefill
+
+                return swiglu_prefill(x, self.gate_up_proj, self.down_proj)
+        return self._forward(x)
+
+    def _forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

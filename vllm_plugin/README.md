@@ -58,7 +58,7 @@ Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6all
 | `tools/check_hisparse_resolver.py` | GPU parity & microbenchmark: L2-scratch HiSparse resolver vs stock LDS and CPU reference (MTP-2, MTP-3, DFlash2 `N=5`/`N=7`) |
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (written for the 0.28 image: adapt its model path) |
-| `patches/exl3-fork/` | kernel patches `0001`–`0014` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE, fused MoE prefill) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0015` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE, fused MoE prefill) |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
 | `tests/offline_probe.py` | offline load + greedy generation, options as JSON |
 
@@ -250,6 +250,16 @@ fuses the output rotations, silu and down's input rotation; a down kernel adds t
 1,024-token chunk the MoE layer takes 1.40 ms instead of 6.5 ms; 7k prefill 2.0x, 137k needle 79.6 -> 45.8 s with
 the same VRAM peak (see `docs/QWEN4.md`, prefill MoE). Bits 2-4 and gate/up of equal width; `EXL3_MOE_PREFILL=0`
 or anything else falls back to the expert-group path.
+
+Patch 0015 (`0015-gemv-mr-wmma.patch`, new unit `rocm/quant/exl3_gemv_mrw_rdna.hip`) adds `exl3_gemv_mrw`, the
+multi-row GEMV on WMMA (2–16 rows, mcg): one launch rotates the input, one decodes each trellis tile once and multiplies
+all rows with a single matrix instruction. Its cost is nearly flat in rows: a 6656 × 19968 layer at 3 bpw takes 108 µs for
+8 rows and 117 for 16 (before: 242 and 451; one row: 98). Rows match the one-row GEMV to fp16 rounding, not bitwise. Used
+from 3 rows on; `EXL3_MRW=0` restores the fused GEMV, `EXL3_MRW_MIN` moves the threshold. Muse Glimmer + DFlash2:
+50.8 → 74.5 tok/s (N=3 → N=7); Qwen4 + DFlash2 N=6: 185.9 → 202.9 tok/s.
+
+`EXL3_RECON_MAX_ELEMS` (33226752) caps the buffer that prefill rebuilds fp16 weights in (63 MiB; Muse's `down_proj` needed
+253 MiB). Qwen4's slices are below the cap.
 
 The kernel extension must include `patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`: without it the
 gated shared-expert merge is wrong on AMD and MoE outputs are 20-40% off (see `docs/QWEN4.md`, finding 1).
