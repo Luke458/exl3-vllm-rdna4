@@ -20,6 +20,10 @@ project's MIT license does not replace model or dependency terms.
 - Qwen4-35B-A3B: base model [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen
   team; the tested EXL3 quant is [Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)
   (revision `7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5`), listed under Apache-2.0.
+- Muse Glimmer 1.5 30B: base model by meta-models; the tested EXL3 quant is
+  [Luke6allo/Muse-Glimmer-1.5-30B-Unbound-EXL3-3bpw](https://huggingface.co/Luke6allo/Muse-Glimmer-1.5-30B-Unbound-EXL3-3bpw)
+  (see `LICENSE` and `NOTICE` there); the drafter is
+  [meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant), Apache-2.0.
 
 ## 0xSero/exl3xpu (MIT)
 
@@ -53,6 +57,9 @@ SOFTWARE.
 ```
 
 ## vLLM (Apache-2.0)
+
+`vllm_plugin/exl3rocm/muse_glimmer.py`, `muse_glimmer_reasoning.py` and `muse_glimmer_tools.py` are modified copies of vLLM's
+Muse Glimmer model and parsers (copyright contributors to the vLLM project); the changes are noted in the files.
 
 `vllm_plugin/exl3rocm/kv_int4.py` uses the cache format of vLLM 0.28.0's
 `vllm/v1/attention/ops/int4_per_token_head.py` and adapts its attention kernel (`_attn_packed`, copyright

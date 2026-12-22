@@ -1,7 +1,7 @@
 # exl3rocm: EXL3 weights in vLLM on the RX 9070 XT (gfx1201)
 
 An out-of-tree vLLM quantization plugin that serves EXL3 (trellis-quantized)
-checkpoints on RDNA4: Qwen4-35B-A3B (dense EXL3 layers, EXL3 MoE experts, hyper-connections, the PLE n-gram
+checkpoints on RDNA4: Muse Glimmer 1.5 30B (see [its page](../docs/models/muse-glimmer.md)) and Qwen4-35B-A3B (dense EXL3 layers, EXL3 MoE experts, hyper-connections, the PLE n-gram
 table) on **vLLM main** (commit `7f302bd`), built natively for gfx1201 by `tools/build_vllm_main.sh`.
 
 Qwen3.8-27B was first released with this plugin on the community
@@ -64,7 +64,7 @@ Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6all
 
 ## Quick start
 
-See the [top-level quickstart](../README.md#quickstart) for the full commands. In short:
+See the [top-level quickstart](../README.md#quickstart) and the model pages in [`docs/models/`](../docs/models) for the full commands. In short:
 
 ```bash
 vllm_plugin/tools/build_vllm_main.sh                              # vLLM + plugin + extension (~/models/exl3ext-main)
