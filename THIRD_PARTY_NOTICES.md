@@ -10,8 +10,7 @@ the patch files contain upstream source context.
 `vllm_plugin/patches/exl3-fork/` holds further patches to the same fork (MIT, as above), including
 `0004-block-reduce-broadcast-lane0.patch`, a one-line fix to the fork's `reduction.cuh`.
 `vllm_plugin/exl3rocm/qwen4.py` reimplements the fork's EXL3 reconstruction math (Hadamard transforms and
-the `mcg` codebook) in torch, and `tools/qwen4_moe_compat.py` registers an architecture alias on the fork's
-Qwen4Exp classes at runtime; neither copies fork source files.
+the `mcg` codebook) in torch; it does not copy fork source files.
 
 ## Models
 
@@ -21,16 +20,13 @@ project's MIT license does not replace model or dependency terms.
 - Qwen4-35B-A3B: base model [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by the Qwen
   team; the tested EXL3 quant is [Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB)
   (revision `7bcdef51fda6862f8fbf13c7f3f2928d0b5c5ad5`), listed under Apache-2.0.
-- Qwen3.8-27B: base model by the Qwen team; the tested EXL3 quant is the
-  [GestaltLabs checkpoint](https://huggingface.co/GestaltLabs/Qwen3.8-27B-EXL3-11.5GB), listed under Apache-2.0.
 
 ## 0xSero/exl3xpu (MIT)
 
 `vllm_plugin/exl3rocm/plugin.py` adapts the vLLM quantization-plugin structure of
 [0xSero/exl3xpu](https://github.com/0xSero/exl3xpu) (commit 6872a30): checkpoint-driven
 EXL3 module discovery, fused-module shard handling with per-shard input scales, and the
-plugin entry point. `vllm_plugin/patches/vllm-0.28.0-rdna4/gdn_attn_mask_sync.patch` ports
-its GDN metadata mask-index fix. License text:
+plugin entry point. License text:
 
 ```
 MIT License
@@ -58,17 +54,10 @@ SOFTWARE.
 
 ## vLLM (Apache-2.0)
 
-`vllm_plugin/patches/vllm-0.28.0-rdna4/gdn_attn.py` is a modified copy of
-`vllm/v1/attention/backends/gdn_attn.py` from vLLM 0.28.0 (as shipped in the
-`capicua25x/vllm-rocm-rdna4:0.28.0-rdna4` image), copyright contributors to the vLLM
-project, licensed under the Apache License 2.0
-(https://www.apache.org/licenses/LICENSE-2.0). The changes are the GDN metadata
-mask-index fix and one metadata build per step shared across GDN layers; the
-`.patch` files next to it show the exact differences.
-
 `vllm_plugin/exl3rocm/kv_int4.py` uses the cache format of vLLM 0.28.0's
-`vllm/v1/attention/ops/int4_per_token_head.py` and adapts its attention kernel (`_attn_packed`, same
-copyright and license): the nibble layout, zero-point-in-scale encoding, randomized Hadamard sign vector and
+`vllm/v1/attention/ops/int4_per_token_head.py` and adapts its attention kernel (`_attn_packed`, copyright
+contributors to the vLLM project, licensed under the Apache License 2.0,
+https://www.apache.org/licenses/LICENSE-2.0): the nibble layout, zero-point-in-scale encoding, randomized Hadamard sign vector and
 the split-KV / online-softmax structure come from it. The plugin otherwise only imports vLLM at runtime and
 does not redistribute it.
 

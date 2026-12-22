@@ -163,8 +163,7 @@ plausible text for a while, which made it hard to spot. The fix is one line:
 
 It is [`vllm_plugin/patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch`](../vllm_plugin/patches/exl3-fork/0004-block-reduce-broadcast-lane0.patch),
 verified standalone for 32- to 1,024-thread blocks. It affects every MoE model in the fork that uses the gated
-shared expert (Qwen3.5 / Qwen3.8-Next / Qwen4). For extensions built without the patch, `tools/qwen4_moe_compat.py`
-replaces the op with a torch implementation.
+shared expert (Qwen3.5 / Qwen3.8-Next / Qwen4).
 
 **2. Expandable segments corrupted live weights.** The fork turns on PyTorch's `expandable_segments` allocator
 option at import unless `PYTORCH_CUDA_ALLOC_CONF` is set (`EXL3_EXPANDABLE_SEGMENTS=0` opts out). With the ROCm
@@ -174,8 +173,7 @@ all 93,192 weight tensors of the standalone Qwen4 model found 5 EXL3 `trellis` t
 crashed in the MoE router (`bincount only supports 1-d non-negative integral inputs`). With
 `EXL3_EXPANDABLE_SEGMENTS=0`, three forwards with `empty_cache()` between them changed nothing. On the vLLM 0.28
 route, `PYTORCH_HIP_ALLOC_CONF=expandable_segments:True` had already caused a GPU memory-access fault. Every
-launcher in this repo now turns the option off (`tools/serve.py` too, unless you set `PYTORCH_CUDA_ALLOC_CONF`
-yourself). Whether the Qwen3.8 standalone path was affected has not been checked, but the mechanism is generic.
+launcher in this repo now turns the option off.
 
 **3. torch 2.14 needs C++20 for extensions.** torch 2.14's headers use `operator<=>` and `std::strong_ordering`,
 and the fork's `setup.py` pins `-std=c++17`, so the extension does not compile against it.
@@ -1231,16 +1229,8 @@ replay profiles' KV budgets are then too small for 256k).
 
 ## Standalone exllamav3 path
 
-`tools/serve.py` (the single-user server on the ROCm fork's own runtime, see [STANDALONE.md](STANDALONE.md)) also
-loads this checkpoint: when `config.json` names `Qwen4MoeForConditionalGeneration` it calls
-`tools/qwen4_moe_compat.py`'s `register()`, which maps the new architecture name onto the fork's
-`Qwen4ExpForConditionalGeneration` implementation (same tensor layout), dequantizes the 8-bit hyper-connection
-weights at load, adapts the n-gram row width (128 instead of the fork's 160) and works around finding 1.
-The served name then defaults to `qwen4-35b-a3b`; `--cache-size 32768` gives a 32k cache. That wiring is
-covered by the CPU tests, but serving Qwen4 through the HTTP launcher has not been run yet.
-
-Measured with the fork's generator directly (`experiments/0029`, 3,510-token prompt, greedy): decode 25-28 tok/s, warm prefill about 1.7k
-tok/s; peak allocated 13,411 MiB with the default 8k cache and 13,934 MiB with a 32k cache. MTP decoded at
-18.5 tok/s with 45 of 160 draft tokens accepted. The vLLM route is about 3x faster at decode. The standalone test
-processes exited with a segmentation fault at interpreter shutdown, after finishing their work; this has not
-been investigated.
+The single-user server on the ROCm fork's own runtime (`tools/serve.py`, from the Qwen3.8 release) also loaded this
+checkpoint through an architecture alias (`tools/qwen4_moe_compat.py`). Both were removed on 2026-12-22; they are in
+this repository's history up to commit `0fd75af`. Measured with the fork's generator directly (3,510-token prompt,
+greedy): decode 25-28 tok/s, warm prefill about 1.7k tok/s, peak allocated 13,411 MiB with an 8k cache; MTP decoded at
+18.5 tok/s with 45 of 160 draft tokens accepted. The vLLM route is about 3x faster at decode.

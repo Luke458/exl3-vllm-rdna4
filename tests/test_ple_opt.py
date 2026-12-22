@@ -138,7 +138,7 @@ def test_real_checkpoint_multi_chunk_lookahead_exact():
     """Verify end-to-end multi-chunk lookahead matches synchronous GPU staging bit-for-bit on the real checkpoint."""
     if not torch.cuda.is_available():
         pytest.skip("GPU required")
-    ng = Path("/home/luke/models/qwen4-35b-a3b-unbound-exl3-16gb/ngram_embedding.safetensors")
+    ng = Path(os.environ.get("MODEL_DIR", Path.home() / "models/qwen4-35b-a3b-unbound-exl3-16gb")) / "ngram_embedding.safetensors"
     if not ng.is_file():
         pytest.skip("Unbound EXL3 checkpoint not present")
     from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids

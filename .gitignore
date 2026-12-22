@@ -1,5 +1,5 @@
-# Local checkouts (vendor/rocm_exl3, vendor/vllm-main and its build tree, vendor/logs) and Python
-# environments (.venv for the standalone server, .venv-vllm for vLLM main); recreated by the build scripts.
+# Local checkouts (vendor/rocm_exl3, vendor/vllm-main and its build tree, vendor/logs) and the Python
+# environment (.venv-vllm for vLLM main); recreated by the build scripts.
 /vendor/
 /.venv/
 /.venv-vllm/
@@ -35,18 +35,6 @@ vllm_plugin/build/
 *.trace
 *.jsonl.tmp
 
-# Machine-specific measured inputs and historical working notes.
-/configs/acceptance_policy.json
-/configs/acceptance_policy.frozen.json
-/configs/acceptance_policy.frozen.json.sha256
-/configs/shape_manifest.json
-/configs/measured_gates.json
-/progress.json
-/REPORT.md
-/OPEN-ISSUES.md
-/ASSESSMENT-gfx1201-plan.md
-/IMPLEMENTATION_PLAN.md
-/OPTIMIZATION_LOOP.md
 
 # Do not publish credentials accidentally.
 .env

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the ROCm fork's kernel extension natively (host ROCm, no container) against a venv's torch.
 #   build_ext_native.sh <out-dir> [python]      python defaults to .venv-vllm/bin/python
-# Same source as build_ext_in_image.sh: a fresh copy of the pinned fork with the experimental profile
+# A fresh copy of the pinned fork with the experimental profile
 # patches (tools/prepare_backend.py) plus the plugin kernel patches (vllm_plugin/patches/exl3-fork).
 # vendor/ is never modified.
 set -euo pipefail

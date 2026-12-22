@@ -34,7 +34,7 @@
 #   ./serve-qwen4.sh mtp3-64k --generation-config vllm   extra arguments are passed to `vllm serve`
 #
 # Endpoint: http://127.0.0.1:8000/v1, model "qwen4-35b-a3b". Ctrl-C stops the server.
-# Overrides: MODEL_DIR (default ~/models/qwen4-35b-a3b-exl3-16gb), DFLASH_DIR (default ~/models/qwen4-35b-a3b-dflash2),
+# Overrides: MODEL_DIR (default ~/models/qwen4-35b-a3b-unbound-exl3-16gb), DFLASH_DIR (default ~/models/qwen4-35b-a3b-dflash2),
 # EXL3_EXT_DIR (default ~/models/exl3ext-main), VENV (default <repo>/.venv-vllm), EXL3_LOG_FILE (default
 # ~/.cache/vllm-main-exl3/serve.log; set to "" or 0 to disable), EXL3_THINK_TEMPERATURE (default 0.90; 0 to disable),
 # EXL3_ANSWER_TEMPERATURE (default 0.6; "auto" for checkpoint default). Put persistent local overrides in a

@@ -8,9 +8,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m pip install numpy pytest
+      - run: python -m pip install pytest
       - run: >-
           python -m pytest -q
-          tests/test_oracle.py tests/test_arithmetic_bounds.py
-          tests/test_runner_failures.py tests/test_model_gates.py
-          tests/test_serve.py
+          tests/test_prepare_backend.py tests/test_splice_mtp_head.py

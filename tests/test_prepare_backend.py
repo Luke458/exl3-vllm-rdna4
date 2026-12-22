@@ -28,8 +28,8 @@ def test_all_published_patch_digests_match():
     for patches in prepare.PATCHES.values():
         for name, expected in patches:
             assert prepare.digest(ROOT / "patches" / name) == expected
-    assert len(prepare.expected_files("baseline")) == 4
-    assert len(prepare.expected_files("experimental")) == 6
+    assert len(prepare.expected_files("baseline")) == 6
+    assert len(prepare.expected_files("experimental")) == 8
 
 
 def test_invalid_existing_directory_is_never_mutated(tmp_path):
