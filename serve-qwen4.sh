@@ -339,7 +339,7 @@ for sf in glob.glob(os.path.join(d, "*.safetensors")):
     for k, v in hdr.items():
         if k == "__metadata__":
             continue
-        if ("per_layer" in k or "ngram" in k or "visual." in k
+        if ("per_layer" in k or "ngram" in k or "ple_int8" in k or "visual." in k
                 or "hc_up" in k or "hc_down" in k or "hyper" in k):
             continue
         sz += v["data_offsets"][1] - v["data_offsets"][0]

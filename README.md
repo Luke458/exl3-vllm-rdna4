@@ -3,9 +3,10 @@
 Serve **Qwen4-35B-A3B** on one **AMD Radeon RX 9070 XT (gfx1201, 16 GB)** that also drives a desktop: an
 OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. With native
 gfx1201 HIP WMMA fusions, fused DFlash2 Triton KV kernels, Octave `sparse_wmma` early-exit, and a `W4A16-g64`
-INT4 DFlash2 drafter, served 256k decode averages **273 tok/s** (**372 tok/s** on math, **320 tok/s** on SQL,
-**13.51 ms/step**) at **~74 MiB less VRAM** than MTP-3; MTP-3 averages **251 tok/s** (**12.22 ms/step**) with
-no extra drafter, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
+INT4 DFlash2 drafter, served 256k decode averages **282 tok/s** on Unbound v2.0 (`2.99 bpw` Option A w/ `incoai`
+DFlash2 `N=6`: **387 tok/s** math, **316 tok/s** SQL, **13.91 ms/step**, **-66 MiB VRAM** vs MTP-3) and
+**273 tok/s** on v1.1 (`2.92 bpw`, **13.51 ms/step**); baked-in MTP-3 averages **248–251 tok/s** (**12.2–12.6 ms/step**)
+with no extra drafter, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
 
 The repository holds a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) with custom gfx1201 kernels on a ROCm
 port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no weights or binaries.
@@ -15,19 +16,23 @@ port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no w
 RX 9070 XT 16 GB: kernel patches `0001`–`0014` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
 `EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`) + upstream vLLM backports (`EXL3_DFLASH_KV_FUSE=1`,
 `EXL3_OCTAVE_EARLY_EXIT=1`, `EXL3_DFLASH_SWA_PAGE_FIT=1`, `EXL3_GDN_PRUNE_SPILL=1`, `EXL3_UPSTREAM_FIXES=1`),
-vLLM `7f302bd`, the Unbound checkpoint (2.92 bpw), Octave KV cache (`octave_k3v4`). All profiles below serve the
-full 262,144-token context with attention K/V in pinned host RAM and prefix caching.
+vLLM `7f302bd`, Unbound v2.0 (`2.99 bpw` Option A, `7 bpw` shared, `8 bpw` QSA indexer, `19.37 GiB` INT8 PLE
+sidecar) and v1.1 (`2.92 bpw`), Octave KV cache (`octave_k3v4`). All profiles below serve the full 262,144-token
+context with attention K/V in pinned host RAM and prefix caching.
 
 **Served 256k decode** (measured 2026-12-22 through the HTTP server: 4 greedy 256-token prompts — code, math,
 prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full 137k–256k + vision margin under
 15,900 MiB):
 
-| Profile | Decoding | Avg tok/s | Code / Math / Prose / SQL | Step | 4-prompt `fdinfo` | Budget (headroom) |
+| Profile | Checkpoint / Drafter | Avg tok/s | Code / Math / Prose / SQL | Step | 4-prompt `fdinfo` | Budget (headroom) |
 |---|---|---:|---|---:|---:|---:|
-| **`vision-dflash2-n6-256k-host`** *(default w/ DFlash2)* | DFlash2 `N=6` INT4 | **273.3** | 237 / **372** / 165 / **320** | **13.51 ms** | 14,170 MiB | 14,605 (**1,295**) |
-| `vision-dflash2-256k-host` *(pre-backports)* | DFlash2 `N=5` INT4 | 247.2 *(259.0 INT8)* | 201 / 339 / 152 / 297 | 13.59 ms | **14,154 MiB** | 14,590 (**1,310**) |
-| `vision-dflash2-n7-256k-host` *(pre-backports)* | DFlash2 `N=7` INT4 | 251.1 | 200 / **372** / 155 / 278 | 14.95 ms | 14,184 MiB | 14,625 (**1,275**) |
-| **`vision-mtp3-256k-host`** *(fallback default)* | MTP-3 | **250.8** | **253** / 288 / **192** / 271 | **12.22 ms** | 14,244 MiB | 14,645 (**1,255**) |
+| **`vision-dflash2-n6-256k-host`** *(v2.0 + incoai)* | v2.0 `2.99 bpw`, DFlash2 `N=6` INT4 | **282.2** | **248** / **387** / 179 / 316 | 13.91 ms | 14,451 MiB | 14,879 (**1,021**) |
+| `vision-dflash2-n6-256k-host` *(v2.0 + RadixArk)* | v2.0 `2.99 bpw`, DFlash2 `N=6` INT4 | 246.9 | 223 / 333 / 159 / 273 | 15.77 ms | 14,451 MiB | 14,879 (**1,021**) |
+| **`vision-mtp3-256k-host`** *(v2.0 baked-in MTP)* | v2.0 `2.99 bpw`, MTP-3 | **248.0** | 228 / 297 / **193** / 274 | 12.56 ms | 14,517 MiB | 14,919 (**981**) |
+| `vision-dflash2-n6-256k-host` *(v1.1 + RadixArk)* | v1.1 `2.92 bpw`, DFlash2 `N=6` INT4 | 273.3 | 237 / 372 / 165 / **320** | **13.51 ms** | 14,170 MiB | 14,605 (**1,295**) |
+| `vision-mtp3-256k-host` *(v1.1)* | v1.1 `2.92 bpw`, MTP-3 | 250.8 | **253** / 288 / 192 / 271 | **12.22 ms** | 14,244 MiB | 14,645 (**1,255**) |
+| `vision-dflash2-256k-host` *(v1.1 pre-backports)* | v1.1 `2.92 bpw`, DFlash2 `N=5` INT4 | 247.2 *(259.0 INT8)* | 201 / 339 / 152 / 297 | 13.59 ms | **14,154 MiB** | 14,590 (**1,310**) |
+| `vision-dflash2-n7-256k-host` *(v1.1 pre-backports)* | v1.1 `2.92 bpw`, DFlash2 `N=7` INT4 | 251.1 | 200 / 372 / 155 / 278 | 14.95 ms | 14,184 MiB | 14,625 (**1,275**) |
 
 Before the native HIP HC + MoE router + `W4A16-g64` kernels and the 5 upstream backports, the same 4-prompt suite
 ran at **230.4 tok/s** (`13.05 ms/step`, `14,230 MiB`) on `vision-mtp3-256k-host` and **241.6 tok/s**
@@ -95,7 +100,11 @@ Leave out `chat_template_kwargs` to let the model think (returned in the message
 `VLLM_API_KEY` to require a bearer token. Logs go to `~/.cache/vllm-main-exl3/serve.log`.
 
 The checkpoint is [`Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB`](https://huggingface.co/Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB):
-the abliterated [Qwen4-35B-A3B-Unbound](https://nokeep.ai), quantized here to 2.92 bpw with Qwen's updated MTP head.
+the abliterated [Qwen4-35B-A3B-Unbound](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound) v2.0, quantized to
+`2.99 bpw` Option A (`31×(3,3,3) + 9×(2,2,3)` experts, `7 bpw` shared experts, `8 bpw` QSA indexer, `6 bpw`
+mixers/`lm_head`, dense vision/HCs, and baked-in `2026-12-07` MTP head). Optionally generate the `19.37 GiB` INT8
+PLE sidecar (`python3 vllm_plugin/tools/quantize_ple_int8.py ~/models/qwen4-35b-a3b-unbound-exl3-16gb --verify`,
+~53 s on GPU, `mean_cos=0.999979`) so `EXL3_PLE_INT8=auto` keeps the entire n-gram table warm in host RAM.
 
 Optional downloads:
 - **Stock checkpoint** ([Mia-AiLab](https://huggingface.co/Mia-AiLab), 2.67 bpw, ~470 MiB less VRAM): download it,
