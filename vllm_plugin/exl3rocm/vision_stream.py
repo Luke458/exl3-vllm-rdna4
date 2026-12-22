@@ -101,10 +101,84 @@ def _convert(tower) -> None:
                 "per block", ENV, moved / 2**20, "moved to" if had_gpu_weights else "loaded directly")
 
 
+def _stream_exl3_module(mod, device) -> int:
+    """`_stream_module` for a block whose linears are EXL3: their weights are buffers (exl3_trellis_* / suh / svh)."""
+    slots = [(sub._buffers, k) for sub in mod.modules() for k in list(sub._buffers)
+             if k.startswith(("exl3_trellis_", "exl3_suh_", "exl3_svh_"))]
+    for sub in mod.modules():  # grouped one-row launches read weights through stored addresses, which now change
+        if getattr(sub, "exl3_mgemm_ptrs", None) is not None:
+            sub.exl3_mgemm_ptrs = None
+    hosts, nbytes = [], 0
+    for d, k in slots:
+        h = torch.empty(d[k].shape, dtype=d[k].dtype, device="cpu", pin_memory=True)
+        h.copy_(d[k])
+        d[k] = h
+        hosts.append(h)
+        nbytes += h.numel() * h.element_size()
+    inner = mod.forward
+
+    @functools.wraps(inner)
+    def forward(*args, **kwargs):
+        for (d, k), h in zip(slots, hosts):
+            d[k] = h.to(device, non_blocking=True)
+        try:
+            return inner(*args, **kwargs)
+        finally:
+            for (d, k), h in zip(slots, hosts):
+                d[k] = h
+
+    mod.forward = forward
+    return nbytes
+
+
+def _install_muse() -> None:
+    """Muse Glimmer's 50 vision blocks (1.35 GiB at 6 bpw), streamed the same way from the first encoder pass on."""
+    from .muse_glimmer import MuseGlimmerVisionBlock, MuseGlimmerVisionEncoder as cls
+    if getattr(cls, "_exl3_vision_stream", False):
+        return
+    block_init = MuseGlimmerVisionBlock.__init__
+
+    @functools.wraps(block_init)
+    def __init__(self, *args, **kwargs):
+        # EXL3 buffers in host memory from the start: with a drafter loading next, the whole tower does not fit in VRAM
+        device = torch.get_default_device()
+        with torch.device("cpu"):
+            block_init(self, *args, **kwargs)
+        for p in self.parameters():  # norms and biases stay on the GPU
+            p.data = p.data.to(device)
+
+    MuseGlimmerVisionBlock.__init__ = __init__
+    orig_forward = cls.forward
+
+    @functools.wraps(orig_forward)
+    def forward(self, *args, **kwargs):
+        if getattr(self, "_exl3_streamed", False):
+            return orig_forward(self, *args, **kwargs)
+        self._exl3_streamed = True
+        device = self.conv1_linear.weight.device
+        torch.cuda.synchronize()
+        moved = sum(_stream_exl3_module(b, device) for b in self.transformer)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        logger.info("exl3rocm: %s: %.0f MiB of Muse vision weights in pinned host memory; streamed per block",
+                    ENV, moved / 2**20)
+        out = orig_forward(self, *args, **kwargs)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()  # the startup pass's activations
+        return out
+
+    cls.forward = forward
+    cls._exl3_vision_stream = True
+
+
 def install():
     """Patch Qwen3_VisionTransformer.__init__ and forward (no-op unless EXL3_VISION_STREAM=1)."""
     if not enabled():
         return
+    try:
+        _install_muse()
+    except Exception as e:  # a transformers without Muse Glimmer
+        logger.debug("exl3rocm: Muse vision streaming not installed: %s", e)
     try:
         from vllm.model_executor.models import qwen3_vl
     except Exception as e:  # pragma: no cover

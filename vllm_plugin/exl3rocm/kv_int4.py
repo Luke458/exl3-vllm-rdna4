@@ -65,6 +65,15 @@ def configure_request_slots(max_reqs: int) -> None:
     _req["rows"] = max_reqs + 1
 
 
+def disable_block_sinks() -> None:
+    """KV pages can arrive from outside (KV offload, KV connectors): a restored page lands in another block, whose
+    sink rows are still the previous occupant's, and attention would read those. The tail ring is position-tagged
+    and stays on. Call before the KV cache is first used."""
+    if _CFG["sinks"] > 0:
+        _CFG["sinks"] = 0
+        _exact.clear()
+
+
 def _slot_buffer(device) -> torch.Tensor | None:
     if _req["slot"] is None and _req["rows"] > 0:
         _req["slot"] = torch.full((1024,), _req["rows"] - 1, dtype=torch.int32, device=device)
@@ -105,6 +114,7 @@ def exact_buffers(name: str | None, num_blocks: int, heads: int, d: int, device)
         tail = _CFG["tail"] if _slot_buffer(device) is not None else 0
         rows = max(_req["rows"], 1)
         # one allocation per layer (four separately rounded buffers cost ~2x the ~3.6 MB of data)
+        num_blocks = num_blocks if sk else 1  # never read without sinks
         sink_n, ring_n = num_blocks * max(sk, 1) * heads * d, rows * max(tail, 1) * heads * d
         slab = torch.zeros(2 * sink_n + 2 * ring_n, dtype=torch.float16, device=device)
         parts = slab.split([sink_n, sink_n, ring_n, ring_n])

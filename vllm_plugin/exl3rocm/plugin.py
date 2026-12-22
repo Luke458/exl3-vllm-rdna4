@@ -44,6 +44,12 @@ FUSED = {
     "kv_proj": ["key_proj", "value_proj"],          # Qwen4 PLE layer
 }
 QKV_IDS = {"q": 0, "k": 1, "v": 2}
+# vLLM module leaf -> checkpoint module leaf, for modules a model's hf_to_vllm_mapper renames. Tried only when
+# the vLLM name itself has no EXL3 tensors.
+CKPT_ALIASES = {
+    "output_gate_proj": "gate_proj",                # Muse Glimmer attention output gate (self_attn.gate_proj)
+    "o_proj": "proj", "c_fc": "fc1", "c_proj": "fc2",  # Muse Glimmer vision tower and adapter
+}
 # checkpoint dtype of each EXL3 tensor; the 0-size load targets use it (vLLM warns on a dtype mismatch)
 _EXL3_PARAM_DTYPES = {"trellis": torch.int16, "suh": torch.float16, "svh": torch.float16,
                       "mul1": torch.int32, "mcg": torch.int32}
@@ -83,6 +89,12 @@ def _norm_key(k: str) -> str:
         return "visual." + ".".join(parts[parts.index("visual") + 1:])
     if "mtp" in parts:
         return "mtp." + ".".join(parts[parts.index("mtp") + 1:])
+    # Muse Glimmer: checkpoint vision_tower.layers.N = vLLM vision_encoder.transformer.N
+    for tower in ("vision_tower", "vision_encoder"):
+        if tower in parts:
+            return "vision_tower." + re.sub(r"^transformer\.", "layers.", ".".join(parts[parts.index(tower) + 1:]))
+    if "vision_adapter" in parts:
+        return "vision_adapter." + parts[-1]
     m = re.search(r"(layers\.\d+\..*)$", k)
     if m:
         return m.group(1)
@@ -204,6 +216,10 @@ class Exl3Config(QuantizationConfig):
         base, _, leaf = key.rpartition(".")
         members = [f"{base}.{p}" if base else p for p in FUSED.get(leaf, [leaf])]
         found = [self.modules.get(m) for m in members]
+        if all(f is None for f in found) and leaf in CKPT_ALIASES:
+            # vLLM renamed the module while loading (its hf_to_vllm_mapper); look up the checkpoint name
+            members = [f"{base}.{CKPT_ALIASES[leaf]}" if base else CKPT_ALIASES[leaf]]
+            found = [self.modules.get(m) for m in members]
         if all(f is None for f in found):
             return None
         assert all(f is not None for f in found), f"exl3rocm: partially quantized fused module {prefix}"
@@ -415,6 +431,13 @@ class Exl3LinearMethod(LinearMethodBase):
         # map vLLM output partitions onto checkpoint groups (a group may span partitions,
         # e.g. in_proj_qkv covers q, k, v of in_proj_qkvz)
         group_n = [g[3] for g in self.groups]
+        # EXL3 pads a module's output width to a multiple of 128 (Muse Glimmer's lm_head: vocab 202048 stored as
+        # 202112 rows). The padding rows sit at the end of the last group: compute them, slice them off in apply.
+        pad = sum(group_n) - sum(parts)
+        layer.exl3_out_n = None
+        if parts and 0 < pad < 128:
+            layer.exl3_out_n = sum(parts)
+            parts[-1] += pad
         part_to_group, gi, acc = [], 0, 0
         for p in parts:
             assert gi < len(group_n), f"exl3rocm: partitions {parts} do not tile groups {group_n}"
@@ -486,6 +509,8 @@ class Exl3LinearMethod(LinearMethodBase):
         return load
 
     def process_weights_after_loading(self, layer):
+        if layer.exl3_trellis_0.is_meta and not layer.exl3_loaded:
+            return  # a tower vLLM skips (its modalities are limited to 0): built on the meta device, never loaded
         ng = len(layer.exl3_n)
         missing = [(k, g) for k in ("trellis", "suh", "svh") for g in range(ng) if (k, g) not in layer.exl3_loaded]
         assert not missing, f"exl3rocm: missing tensors {missing}"
@@ -526,6 +551,8 @@ class Exl3LinearMethod(LinearMethodBase):
             *(layer.exl3_mgemm_ptrs or (None, None, None)))
         if y.dtype != x.dtype:
             y = y.to(x.dtype)
+        if getattr(layer, "exl3_out_n", None) is not None:  # drop EXL3's output padding rows (see create_weights)
+            y = y[..., :layer.exl3_out_n]
         if bias is not None:
             y = y + bias
         return y
@@ -983,7 +1010,8 @@ def _draft_blocks(n_blocks_total: int) -> list[int]:
     n = int(os.environ.get("EXL3_DRAFT_VOCAB_BLOCKS", "640"))
     if n <= 0 or n >= n_blocks_total:
         return []
-    return sorted(set(range(n)) | set(range(max(n, n_blocks_total - 16), n_blocks_total)))
+    tail = int(os.environ.get("EXL3_DRAFT_VOCAB_TAIL_BLOCKS", "16"))  # Muse Glimmer needs 17 (chat tokens from id 200000)
+    return sorted(set(range(n)) | set(range(max(n, n_blocks_total - tail), n_blocks_total)))
 
 
 def _split_lm_head_for_draft(layer):
@@ -1294,6 +1322,14 @@ def _install_kv_int4_request_slots(kv_int4):
         return batch
 
     mr.GPUModelRunner.prepare_inputs = prepare_inputs
+    orig_init_kv = mr.GPUModelRunner.initialize_kv_cache
+
+    def initialize_kv_cache(self, *args, **kw):
+        if self.vllm_config.kv_transfer_config is not None:
+            kv_int4.disable_block_sinks()
+        return orig_init_kv(self, *args, **kw)
+
+    mr.GPUModelRunner.initialize_kv_cache = initialize_kv_cache
 
 
 def _install_debug_graph_timing():
@@ -1537,11 +1573,25 @@ def _install_kv_int4_emulation(which):
     cls._exl3_kv_emu = True
 
 
+def _install_muse_glimmer():
+    """Serve Muse Glimmer 1.5 with vLLM main's 2026-12-21 model and parsers (the pinned vLLM has the 1.0 ones)."""
+    if os.environ.get("EXL3_MUSE_GLIMMER", "1") == "0":
+        return
+    from vllm.model_executor.models.registry import ModelRegistry
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.tool_parsers import ToolParserManager
+    for arch in ("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM"):
+        ModelRegistry.register_model(arch, "exl3rocm.muse_glimmer:MuseGlimmerForCausalLM")
+    ReasoningParserManager.register_lazy_module("muse_glimmer", "exl3rocm.muse_glimmer_reasoning", "MuseGlimmerReasoningParser")
+    ToolParserManager.register_lazy_module("muse_glimmer", "exl3rocm.muse_glimmer_tools", "MuseGlimmerToolParser")
+
+
 def register():
     """vllm.general_plugins entry point (runs in every vLLM process)."""
     if os.environ.get("EXL3_DEBUG_GRAPH_TIME"):
         _install_debug_graph_timing()
     from . import ops  # noqa: F401  (registers torch.ops.exl3rocm.linear)
+    _install_muse_glimmer()
     _install_fp8_embedding_hook()  # fp8 or host embedding; a no-op unless the checkpoint config asks for one
     _install_visual_qkv_filter()
     from . import vision_cpu

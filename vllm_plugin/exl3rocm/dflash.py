@@ -27,6 +27,7 @@ not beat MTP-1 overall (faster on code, slower on prose), so no serve profile us
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import os
@@ -204,6 +205,39 @@ def _drafter_placeholders() -> None:
     VocabParallelEmbedding.__init__ = vpe_init
 
 
+_STAGE_MIN_BYTES = 64 * 2**20
+
+
+def _stage_large_drafter_linears() -> None:
+    """Build a drafter's large linears in host memory; ``_quantize_dflash_drafter`` then moves them to the GPU one at a
+    time, already quantized. Muse Glimmer's drafter is 5.2 GiB in fp16 and would not fit beside its target before
+    quantization. Only weights >= 64 MiB are staged, so the Qwen4 drafter (largest: 40 MiB fc) loads as before.
+    ``EXL3_DFLASH_STAGE=0`` disables."""
+    if os.environ.get("EXL3_DFLASH_STAGE", "1") == "0" or (
+            os.environ.get("EXL3_DFLASH_INT4", "1") == "0" and os.environ.get("EXL3_DFLASH_INT8", "1") == "0"):
+        return
+    import torch
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    from . import plugin
+
+    orig = UnquantizedLinearMethod.create_weights
+    if getattr(orig, "_exl3_stage", False):
+        return
+
+    @functools.wraps(orig)
+    def create_weights(self, layer, input_size_per_partition, output_partition_sizes, *args, **kwargs):
+        nbytes = 2 * input_size_per_partition * sum(output_partition_sizes)
+        if not plugin._BUILDING_DRAFTER.get("dflash") or nbytes < _STAGE_MIN_BYTES:
+            return orig(self, layer, input_size_per_partition, output_partition_sizes, *args, **kwargs)
+        with torch.device("cpu"):
+            orig(self, layer, input_size_per_partition, output_partition_sizes, *args, **kwargs)
+        layer._exl3_staged = True
+
+    create_weights._exl3_stage = True
+    UnquantizedLinearMethod.create_weights = create_weights
+
+
 def _host_codebooks(model) -> None:
     """DFlash2's candidate selector keeps two [vocab, rank] codebooks (2 x 121 MiB fp16 for Qwen4)
     but a draft step reads only the rows of its ~16 candidates per position. Keep them in pinned host
@@ -287,6 +321,10 @@ def _quantize_dflash_drafter(model) -> None:
     bytes_before = bytes_after = 0
     max_ws8 = 0
     dev = None
+    gpu = inner.norm.weight.device
+
+    def quantize8(w):  # staged (host) weights are quantized on the host: the fp32 copies of a large fc need > 1.5 GiB
+        return tuple(x.to(gpu) for x in w8a16_linear.quantize_w8a16_g128(w))
     with torch.no_grad():
         for name, mod in inner.named_modules():
             if not isinstance(mod, LinearBase):
@@ -294,12 +332,17 @@ def _quantize_dflash_drafter(model) -> None:
             if not isinstance(getattr(mod, "quant_method", None), UnquantizedLinearMethod):
                 continue
             w = getattr(mod, "weight", None)
-            if w is None or not w.is_cuda or w.ndim != 2 or w.dtype != torch.float16:
+            staged = getattr(mod, "_exl3_staged", False)
+            if w is None or not (w.is_cuda or staged) or w.ndim != 2 or w.dtype != torch.float16:
+                if staged:
+                    raise RuntimeError(f"exl3rocm: staged drafter weight {name} cannot be quantized")
                 continue
             n, k = w.shape
             if k % w8a16_linear.GROUP_SIZE != 0 or n * k < 256 * w8a16_linear.GROUP_SIZE:
+                if staged:
+                    mod.weight.data = w.data.to(gpu)
                 continue
-            dev = w.device
+            dev = gpu
             bytes_before += w.numel() * w.element_size()
             # Keep `fc` (5-layer concat) and tiny <=2 MiB linears at INT8 when keep_fc=True
             want_int4 = (
@@ -309,14 +352,14 @@ def _quantize_dflash_drafter(model) -> None:
                 and not (keep_fc and (name == "fc" or name.endswith(".fc") or w.nbytes <= 2 * 1024 * 1024))
             )
             if want_int4:
-                wq4, sz4 = w4a16_linear.quantize_w4a16_g64(w.data)
+                wq4, sz4 = w4a16_linear.quantize_w4a16_g64(w.data.to(gpu))
                 bytes_after += wq4.nbytes + sz4.nbytes
                 mod.register_buffer("exl3_wq4", wq4, persistent=False)
                 mod.register_buffer("exl3_sz4", sz4, persistent=False)
                 mod.quant_method = m4
                 n_mod4 += 1
             elif use_int8:
-                wq, sc_t = w8a16_linear.quantize_w8a16_g128(w.data)
+                wq, sc_t = quantize8(w.data)
                 bytes_after += wq.nbytes + sc_t.nbytes
                 _, _, _, sk, _ = w8a16_linear._pick_config(16, n, k)
                 if sk > 1:
@@ -327,11 +370,15 @@ def _quantize_dflash_drafter(model) -> None:
                 n_mod8 += 1
             else:
                 bytes_after += w.numel() * w.element_size()
+                if staged:
+                    mod.weight.data = w.data.to(gpu)
                 continue
             if "weight" in mod._parameters:
                 del mod._parameters["weight"]
 
         fkv = getattr(inner, "_fused_kv_weight", None)
+        if fkv is not None and not fkv.is_cuda:  # built from staged qkv weights
+            fkv = inner._fused_kv_weight = fkv.to(gpu)
         if fkv is not None and fkv.is_cuda and fkv.ndim == 2 and fkv.dtype == torch.float16 \
                 and fkv.shape[1] % w8a16_linear.GROUP_SIZE == 0:
             n, k = fkv.shape
@@ -913,6 +960,77 @@ def _patch_dflash_swa_page_fit() -> None:
     cls.get_kv_cache_config = get_kv_cache_config
 
 
+def _keep_offload_window(cfg, vllm_config):
+    """KV offload to host RAM: back one more prefix-cache step of the drafter's window.
+    vLLM backs (and so stores) only the drafter blocks a request of L tokens can read, from L - window on, but the
+    offloading connector asks for the full window below the hit, which lies up to one block-size step below L. That
+    lookup always missed, so no conversation was ever restored from RAM while a DFlash drafter was loaded."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    params = getattr(getattr(cfg, "manager_config", None), "params", None)
+    if vllm_config.kv_transfer_config is None or not isinstance(params, DFlashSlidingWindowManager.Params):
+        return cfg
+    # tail_tokens = window + num_speculative_tokens * max_in_flight_steps, the only use of num_speculative_tokens
+    extra = vllm_config.cache_config.block_size + 16
+    n = params.num_speculative_tokens + -(-extra // params.max_in_flight_steps)
+    return dataclasses.replace(cfg, manager_config=cfg.manager_config.replace_params(num_speculative_tokens=n))
+
+
+def _patch_offload_store_mask() -> None:
+    """Second half of _keep_offload_window: store the extra step too. The store mask keeps only what a request ending
+    at the boundary itself reads; widen it by the margin _keep_offload_window put into the tail (none = unchanged)."""
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager as M
+
+    orig = M.reachable_block_mask.__func__
+    if getattr(orig, "_exl3_offload_window", False):
+        return
+
+    @functools.wraps(orig)
+    def reachable_block_mask(cls, start_block, end_block, alignment_tokens, block_size, manager_config, *args, **kwargs):
+        params = manager_config.params
+        margin = params.tail_tokens - params.sliding_window
+        if alignment_tokens is not None and margin >= alignment_tokens + 16:
+            manager_config = manager_config.replace_params(sliding_window=params.sliding_window + alignment_tokens + 16)
+        return orig(cls, start_block, end_block, alignment_tokens, block_size, manager_config, *args, **kwargs)
+
+    reachable_block_mask._exl3_offload_window = True
+    M.reachable_block_mask = classmethod(reachable_block_mask)
+
+
+def _patch_draft_window_shared_page() -> None:
+    """Quantized target KV with fp16 window layers (--kv-cache-dtype-skip-layers sliding_window) shares one page size.
+    vLLM sizes the target's window blocks to fit that page but gives a drafter's window layers the primary block size,
+    and then pads every page up to the drafter's: with Muse Glimmer (int4, 272 bytes/token) and its drafter (4 KiB/token)
+    256k of context asked for 13.4 GiB instead of ~1.2. Give the drafter's window layers a smaller block that fits the
+    shared page (needs --block-size 256 there). ``EXL3_DRAFT_SHARED_PAGE=0`` disables."""
+    if os.environ.get("EXL3_DRAFT_SHARED_PAGE", "1") == "0":
+        return
+    from vllm.model_executor.layers.attention.attention import Attention
+
+    orig = Attention.get_kv_cache_config
+    if getattr(orig, "_exl3_shared_page", False):
+        return
+
+    @functools.wraps(orig)
+    def get_kv_cache_config(self, vllm_config):
+        cfg = _keep_offload_window(orig(self, vllm_config), vllm_config)
+        shared = vllm_config.cache_config.skip_page_size_padded
+        spec = getattr(cfg, "spec", None)
+        if not (shared and spec is not None and getattr(self, "is_draft_layer", False) and self.sliding_window is not None):
+            return cfg
+        per_token = spec.real_page_size_bytes // spec.block_size
+        block = shared // per_token // 16 * 16  # kernel blocks are multiples of 16
+        if block < 16 or spec.block_size <= block:
+            return cfg
+        while spec.block_size % block:
+            block -= 16
+        padded = None if block * per_token == shared else shared
+        return dataclasses.replace(cfg, spec=dataclasses.replace(spec, block_size=block, page_size_padded=padded))
+
+    get_kv_cache_config._exl3_shared_page = True
+    Attention.get_kv_cache_config = get_kv_cache_config
+
+
 def _patch_dflash_ctx_limit_slot() -> None:
     """Backport upstream #71874 (91413427): never assign a writable KV slot to a DFlash query
     position at or past `max_model_len` (prevents overwriting an earlier clamped block)."""
@@ -1060,10 +1178,13 @@ def install() -> None:
         return
     _allow_dflash_method()
     _drafter_placeholders()
+    _stage_large_drafter_linears()
     _residual_scale_fix()
     _patch_dflash2_draft_vocab()
     _patch_dflash_swa_page_fit()
     _patch_dflash_ctx_limit_slot()
+    _patch_draft_window_shared_page()
+    _patch_offload_store_mask()
     for cls in (m.Qwen4ExpForCausalLM, m.Qwen4ExpForConditionalGeneration):
         if getattr(cls.forward, "_exl3_dflash", False):
             continue

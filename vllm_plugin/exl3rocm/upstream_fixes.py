@@ -8,6 +8,9 @@ All patches are opt-out via ``EXL3_UPSTREAM_FIXES=0`` and verify exact source ma
   3. Upstream #75342 (e4ea001a): guard QSA ring state reads against null block 0 in vLLM's fallback
      AMD QSA kernels (`qsa.py`, `qsa_prepare.py`) in addition to our fused `qsa_indexer_fused.py`.
   4. Shared helper ``patch_triton_kernel_source`` also used by ``dflash.py`` for upstream #71874.
+  5. Local fix: ``SamplingParams.update_from_generation_config`` adds generation_config.json's extra EOS ids to
+     ``stop_token_ids`` but not to the frozen ``_stop_token_ids_set`` that ``check_stop`` reads, so a model whose
+     turn ends on a non-tokenizer EOS (Muse Glimmer's ``<|eot|>``, 200008) never stops.
 """
 
 from __future__ import annotations
@@ -184,9 +187,30 @@ def _patch_qsa_fallback_null_block() -> bool:
     return ok
 
 
+def _patch_generation_config_stop_set() -> bool:
+    from vllm.sampling_params import SamplingParams
+
+    orig = SamplingParams.update_from_generation_config
+    if getattr(orig, "_exl3_patched", False):
+        return True
+    if "_stop_token_ids_set" in inspect.getsource(orig):  # fixed upstream
+        return False
+
+    @functools.wraps(orig)
+    def update_from_generation_config(self, *args, **kwargs):
+        orig(self, *args, **kwargs)
+        if self.stop_token_ids is not None:
+            self._stop_token_ids_set = frozenset(self.stop_token_ids)
+
+    update_from_generation_config._exl3_patched = True
+    SamplingParams.update_from_generation_config = update_from_generation_config
+    return True
+
+
 def install() -> None:
     if os.environ.get(ENV, "1") == "0":
         return
+    _patch_generation_config_stop_set()
     _patch_mtp_shift_barriers()
     _patch_hybrid_eviction_order()
     _patch_qsa_fallback_null_block()
