@@ -17,8 +17,8 @@ uvx --from huggingface_hub hf download Luke6allo/Muse-Glimmer-1.5-30B-Unbound-EX
 uvx --from huggingface_hub hf download meta-models/Muse-Glimmer-1.5-30B-assistant \
   --local-dir ~/models/muse-glimmer-1.5-30b-dflash2
 
-# 3. Serve
-./serve-muse.sh vision-dflash-256k
+# 3. Serve (vision-dflash-256k; without the drafter: vision-256k)
+./serve-muse.sh
 ```
 
 The model name in the API is `muse-glimmer-30b`. Reasoning, tool calls and `image_url` parts work through
@@ -28,12 +28,12 @@ The model name in the API is `muse-glimmer-30b`. Reasoning, tool calls and `imag
 
 | Profile | Context | KV cache | Drafter | Images | Server VRAM peak |
 |---|---:|---|:---:|:---:|---:|
-| `128k` (default) | 128k | fp16 | - | - | |
+| `128k` | 128k | fp16 | - | - | |
 | `256k` | 256k | fp8 | - | - | |
 | `dflash-128k` | 128k | fp8 | yes | - | 13,721 MiB |
 | `dflash-256k` | 256k | int4 + RAM offload | yes | - | 14,074 MiB |
 | `vision-256k` | 256k | int4 + RAM offload | - | yes | |
-| **`vision-dflash-256k`** | 256k | int4 + RAM offload | yes | yes | 14,290 MiB |
+| **`vision-dflash-256k`** (default) | 256k | int4 + RAM offload | yes | yes | 14,290 MiB |
 | `vision-dflash-128k` | 128k | int4 + RAM offload | yes | yes | ~320 MiB below the 256k one |
 
 Peaks are the server process's own memory in test runs (2026-12-22); blank means not measured this way. With

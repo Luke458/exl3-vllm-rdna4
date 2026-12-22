@@ -2,7 +2,7 @@
 # Serve Muse-Glimmer-1.5-30B (EXL3 3 bpw) with vLLM main and the exl3rocm plugin on a 16 GB gfx1201 card.
 #
 #   profile              context  KV cache                        drafter  images
-#   128k (default)       128k     fp16                            -        -
+#   128k                 128k     fp16                            -        -
 #   256k                 256k     fp8                             -        -
 #   dflash-128k          128k     fp8                             N=7      -
 #   dflash-256k          256k     int4 + host RAM offload         N=7      -
@@ -15,7 +15,7 @@
 # NLL over 32k tokens: fp16 1.633, fp8 1.636, int4 1.637. Offload brings a conversation that left the GPU cache back
 # from RAM instead of prefilling it again (12k tokens: 0.3 s instead of 7.4 s); the active conversation stays in VRAM.
 #
-#   ./serve-muse.sh vision-dflash-256k
+#   ./serve-muse.sh                                 vision-dflash-256k, or vision-256k when the drafter is not downloaded
 #   ./serve-muse.sh 128k --generation-config vllm   extra arguments are passed to `vllm serve`
 #
 # Endpoint: http://127.0.0.1:8000/v1, model "muse-glimmer-30b". Ctrl-C stops the server.
@@ -27,7 +27,9 @@ MODEL_DIR=${MODEL_DIR:-$HOME/models/muse-glimmer-1.5-30b-unbound-exl3-3bpw}
 
 DFLASH_DIR=${DFLASH_DIR:-$HOME/models/muse-glimmer-1.5-30b-dflash2}
 
-PROFILE=${1:-128k}; [ $# -gt 0 ] && shift
+# default: everything on, with the drafter when it is downloaded
+DEFAULT_PROFILE=vision-256k; [ ! -f "$DFLASH_DIR/config.json" ] || DEFAULT_PROFILE=vision-dflash-256k
+PROFILE=${1:-$DEFAULT_PROFILE}; [ $# -gt 0 ] && shift
 # KV: 13 KiB/token fp16 (13 full-attention layers) plus a fixed part for the 39 sliding-window layers
 SPEC=(); MNBT=2048; export EXL3_TEXT_ONLY=1
 # drafter: score the full vocabulary (640 of 1,580 blocks lost 4% speed through fewer accepted drafts), all linears in int4
