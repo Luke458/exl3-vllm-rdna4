@@ -75,5 +75,6 @@ def _install_shared_capture_stream() -> bool:
 
 def install() -> None:
     _install_shared_capture_stream()
-    from . import topk_topp_rdna4
+    from . import topk_topp_rdna4, upstream_fixes
     topk_topp_rdna4.install()
+    upstream_fixes.install()

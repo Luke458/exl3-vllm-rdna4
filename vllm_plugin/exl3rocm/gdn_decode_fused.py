@@ -446,7 +446,50 @@ def _ba_weight(layer):
 _logged = [False]
 
 
+def _prune_gdn_prefill_spilling_configs() -> int:
+    """Backport upstream #74616 (ce92dca8) for ROCm too: prune 2-warp spilling Triton autotune
+    configs in FLA GDN prefill kernels (`chunk_delta_h`, `chunk_o`) so cold-cache autotuning
+    never triggers permanent ROCr wave-scratch VRAM allocations."""
+    if os.environ.get("EXL3_GDN_PRUNE_SPILL", "1") == "0":
+        return 0
+    pruned = 0
+    try:
+        from vllm.third_party.flash_linear_attention.ops import chunk_delta_h, chunk_o
+
+        def _unwrap_autotuner(k):
+            while k is not None and not hasattr(k, "configs") and hasattr(k, "fn"):
+                k = k.fn
+            return k
+
+        k_h = _unwrap_autotuner(getattr(chunk_delta_h, "chunk_gated_delta_rule_fwd_kernel_h_blockdim64", None))
+        if k_h is not None and hasattr(k_h, "configs"):
+            before = len(k_h.configs)
+            k_h.configs = [
+                c for c in k_h.configs
+                if not (c.num_warps == 2 and c.kwargs.get("BV") == 64)
+            ]
+            pruned += before - len(k_h.configs)
+
+        k_o = _unwrap_autotuner(getattr(chunk_o, "chunk_fwd_kernel_o", None))
+        if k_o is not None and hasattr(k_o, "configs"):
+            before = len(k_o.configs)
+            k_o.configs = [
+                c for c in k_o.configs
+                if not (c.num_warps == 2 and c.kwargs.get("BK") == 128 and c.kwargs.get("BV") == 128)
+            ]
+            pruned += before - len(k_o.configs)
+        if pruned > 0:
+            logger.info_once(
+                "exl3rocm: EXL3_GDN_PRUNE_SPILL=1: pruned %d spilling 2-warp GDN prefill autotune configs",
+                pruned,
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.debug("exl3rocm: GDN prefill spill prune skipped (%s)", e)
+    return pruned
+
+
 def install():
+    _prune_gdn_prefill_spilling_configs()
     if os.environ.get(ENV, "1") == "0":
         return
     try:

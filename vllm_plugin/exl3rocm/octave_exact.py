@@ -89,6 +89,65 @@ def patch_geometry(src: str) -> str:
       const T* exact = positions ? ring_lookup<T>(ring, q, index, pos, positions[q], kv, cache.heads)
                                  : nullptr;''')
     s = _sub(s, "positions, recent, sinks, heads, scale, blockIdx.x,", "positions, ring, heads, scale, blockIdx.x,")
+    # sparse_wmma early exit on empty splits & trailing/internal -1 padding tiles (EXL3_OCTAVE_EARLY_EXIT=1)
+    if os.environ.get("EXL3_OCTAVE_EARLY_EXIT", "1") != "0":
+        s = _sub(s, '''  __shared__ int live_cols[16], query_unsafe[4], kv_unsafe[4];''',
+                 '''  __shared__ int live_cols[16], query_unsafe[4], kv_unsafe[4], split_last[4];''')
+        s = _sub(s, '''  if (req < 0 || req >= requests || begin >= end) {
+    fallback();
+    return;
+  }
+  const int qpos = positions ? positions[q] : -1;''',
+                 '''  if (req < 0 || req >= requests || begin >= end) {
+    fallback();
+    return;
+  }
+  // exl3: fast-path uniform tail check (1 scalar load -> 0 overhead when split is full at long ctx);
+  // when tail is -1 padding, scan [begin, end) in parallel to exit empty splits and trim trailing tiles.
+  const int32_t* row_scan = indices + int64_t(q) * index_stride;
+  int eff_end = end;
+  if (row_scan[end - 1] < 0) {
+    int last_idx = begin - 1;
+    for (int idx = begin + tid; idx < end - 1; idx += 128) {
+      if (row_scan[idx] >= 0) last_idx = idx;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      last_idx = max(last_idx, __shfl_xor(last_idx, off, 32));
+    }
+    if (lane == 0) split_last[wave] = last_idx;
+    matrix_lds_barrier();
+    const int split_last_valid = max(max(split_last[0], split_last[1]), max(split_last[2], split_last[3]));
+    if (split_last_valid < begin) {
+      for (int h = wave; h < group; h += 4) {
+        const int64_t output_row = int64_t(q) * heads + kv * group + h;
+        float* dst = splits == 1 ? out + output_row * LD
+                                 : partial + (output_row * splits + split) * Partial;
+#pragma unroll
+        for (int i = 0; i < F::VL; ++i) dst[lane + 32 * i] = 0.f;
+        if (splits > 1 && lane == 0) {
+          dst[LD] = -INFINITY;
+          dst[LD + 1] = 0.f;
+        }
+      }
+      return;
+    }
+    eff_end = split_last_valid + 1;
+  }
+  if (tid < 16) {
+    s.mx[tid] = -INFINITY;
+    s.mass[tid] = 0.f;
+  }
+  const int qpos = positions ? positions[q] : -1;''')
+        s = _sub(s, '''  for (int base = begin; base < end; base += 16) {
+    bool kv_safe = true;
+    for (int t = wave; t < 16; t += 4) {
+      const int pos = base + t < end ? row[base + t] : -1;''',
+                 '''  for (int base = begin; base < eff_end; base += 16) {
+    bool kv_safe = true;
+    for (int t = wave; t < 16; t += 4) {
+      const int pos = base + t < eff_end ? row[base + t] : -1;''')
+
     # sparse_wmma
     s = _sub(s, '''        const T* exact = nullptr;
         if (qpos >= pos) {
@@ -163,6 +222,7 @@ def _build_dir() -> Path:
     for name in ("exact_ring.h", "binding.cpp", "ring_store.hip"):
         h.update((HERE / name).read_bytes())
     h.update(Path(__file__).read_bytes())
+    h.update(f"early_exit={int(os.environ.get('EXL3_OCTAVE_EARLY_EXIT', '1') != '0')}".encode())
     h.update(torch.__version__.encode())
     root = Path(os.environ.get("EXL3_OCTAVE_EXACT_BUILD", Path.home() / ".cache" / "exl3rocm" / "octave_exact"))
     return root / h.hexdigest()[:16]

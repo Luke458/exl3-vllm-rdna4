@@ -254,7 +254,8 @@ def _kernels():
                     & (compressed_slot < num_compressed_blocks * COMP_PAGE_SIZE)
                 )
                 state_block = tl.load(state_table_ptr + request * state_table_stride_req)
-                state_block_valid = (state_block >= 0) & (state_block < num_state_blocks)
+                # Upstream #75342 (e4ea001a): block 0 is the null block and never holds valid ring state.
+                state_block_valid = (state_block > 0) & (state_block < num_state_blocks)
                 safe_state_block = tl.maximum(state_block, 0).to(tl.int64)
                 group_offsets = tl.arange(0, COMPRESS_RATIO)
                 source_positions = end_position - (COMPRESS_RATIO - 1) + group_offsets

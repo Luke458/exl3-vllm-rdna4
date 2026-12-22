@@ -2,10 +2,10 @@
 
 Serve **Qwen4-35B-A3B** on one **AMD Radeon RX 9070 XT (gfx1201, 16 GB)** that also drives a desktop: an
 OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. With native
-gfx1201 HIP WMMA fusions and a `W4A16-g64` INT4 DFlash2 drafter, served 256k decode averages **257 tok/s**
-(**353–372 tok/s** on math, **302 tok/s** on SQL) at **~74–100 MiB less VRAM** than MTP-3 / INT8 DFlash2;
-MTP-3 averages **246 tok/s** (**12.47 ms/step**) with no extra drafter, and prefill reads a 137k-token prompt at
-**~3,000 tok/s**.
+gfx1201 HIP WMMA fusions, fused DFlash2 Triton KV kernels, Octave `sparse_wmma` early-exit, and a `W4A16-g64`
+INT4 DFlash2 drafter, served 256k decode averages **273 tok/s** (**372 tok/s** on math, **320 tok/s** on SQL,
+**13.51 ms/step**) at **~74 MiB less VRAM** than MTP-3; MTP-3 averages **251 tok/s** (**12.22 ms/step**) with
+no extra drafter, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
 
 The repository holds a vLLM plugin ([`vllm_plugin/`](vllm_plugin/README.md)) with custom gfx1201 kernels on a ROCm
 port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no weights or binaries.
@@ -13,9 +13,10 @@ port of ExLlamaV3, and a script that builds vLLM main for gfx1201. It ships no w
 ## Benchmarks
 
 RX 9070 XT 16 GB: kernel patches `0001`–`0014` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
-`EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`), vLLM `7f302bd`, the Unbound checkpoint (2.92 bpw), Octave KV
-cache (`octave_k3v4`). All profiles below serve the full 262,144-token context with attention K/V in pinned host
-RAM and prefix caching.
+`EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`) + upstream vLLM backports (`EXL3_DFLASH_KV_FUSE=1`,
+`EXL3_OCTAVE_EARLY_EXIT=1`, `EXL3_DFLASH_SWA_PAGE_FIT=1`, `EXL3_GDN_PRUNE_SPILL=1`, `EXL3_UPSTREAM_FIXES=1`),
+vLLM `7f302bd`, the Unbound checkpoint (2.92 bpw), Octave KV cache (`octave_k3v4`). All profiles below serve the
+full 262,144-token context with attention K/V in pinned host RAM and prefix caching.
 
 **Served 256k decode** (measured 2026-12-22 through the HTTP server: 4 greedy 256-token prompts — code, math,
 prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full 137k–256k + vision margin under
@@ -23,15 +24,16 @@ prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full
 
 | Profile | Decoding | Avg tok/s | Code / Math / Prose / SQL | Step | 4-prompt `fdinfo` | Budget (headroom) |
 |---|---|---:|---|---:|---:|---:|
-| **`vision-dflash2-n6-256k-host`** *(default w/ DFlash2)* | DFlash2 `N=6` INT4 | **257.1** | 223 / **353** / 150 / **302** | 14.52 ms | 14,170 MiB | 14,605 (**1,295**) |
-| `vision-dflash2-256k-host` | DFlash2 `N=5` INT4 | 247.2 *(259.0 INT8)* | 201 / 339 / 152 / 297 | 13.59 ms | **14,154 MiB** | 14,590 (**1,310**) |
-| `vision-dflash2-n7-256k-host` | DFlash2 `N=7` INT4 | 251.1 | 200 / **372** / 155 / 278 | 14.95 ms | 14,184 MiB | 14,625 (**1,275**) |
-| **`vision-mtp3-256k-host`** *(fallback default)* | MTP-3 | **246.2** | **248** / 284 / **185** / 268 | **12.47 ms** | 14,244 MiB | 14,645 (**1,255**) |
+| **`vision-dflash2-n6-256k-host`** *(default w/ DFlash2)* | DFlash2 `N=6` INT4 | **273.3** | 237 / **372** / 165 / **320** | **13.51 ms** | 14,170 MiB | 14,605 (**1,295**) |
+| `vision-dflash2-256k-host` *(pre-backports)* | DFlash2 `N=5` INT4 | 247.2 *(259.0 INT8)* | 201 / 339 / 152 / 297 | 13.59 ms | **14,154 MiB** | 14,590 (**1,310**) |
+| `vision-dflash2-n7-256k-host` *(pre-backports)* | DFlash2 `N=7` INT4 | 251.1 | 200 / **372** / 155 / 278 | 14.95 ms | 14,184 MiB | 14,625 (**1,275**) |
+| **`vision-mtp3-256k-host`** *(fallback default)* | MTP-3 | **250.8** | **253** / 288 / **192** / 271 | **12.22 ms** | 14,244 MiB | 14,645 (**1,255**) |
 
-Before the native HIP HC + MoE router + `W4A16-g64` kernels, the same 4-prompt suite ran at **230.4 tok/s**
-(`13.05 ms/step`, `14,230 MiB`) on `vision-mtp3-256k-host` and **241.6 tok/s** (`14.63 ms/step`, `14,252 MiB`) on
-`vision-dflash2-256k-host` (`+6.9%` on MTP-3, `-0.97` to `-1.04 ms/step` and `-100 MiB` VRAM on DFlash2). Passing
-`EXL3_DFLASH_INT4=0` runs DFlash2 `N=5` in INT8 (`259.0 tok/s` avg, `250` code / `338` math, `14,254 MiB`).
+Before the native HIP HC + MoE router + `W4A16-g64` kernels and the 5 upstream backports, the same 4-prompt suite
+ran at **230.4 tok/s** (`13.05 ms/step`, `14,230 MiB`) on `vision-mtp3-256k-host` and **241.6 tok/s**
+(`14.63 ms/step`, `14,252 MiB`) on `vision-dflash2-256k-host` (`+8.9%` / `-0.83 ms/step` on MTP-3; `+13.1%` /
+`-1.12 ms/step` and `-82 MiB` VRAM on `vision-dflash2-n6-256k-host` vs INT8 `N=5`; `+4.7%` / `-0.72 ms/step` with
+`+0.0 MiB` VRAM from the 5 upstream backports alone on `N=6`). Passing `EXL3_DFLASH_INT4=0` runs DFlash2 in INT8.
 
 **Long-context prefill & needle recall** (measured 2026-12-12, 137k-token needle prompt + prefix-cached follow-up
 + 640×480 image + sampled requests, 5/5 hidden codes recalled in every profile):
@@ -127,9 +129,12 @@ ones. `./serve-qwen4.sh --list` prints the rest with their VRAM budgets: GPU-onl
 - **Native gfx1201 HIP & Triton fusions** ([`vllm_plugin/exl3rocm/`](vllm_plugin/exl3rocm)): co-resident 64-WG HIP
   WMMA hyper-connection combine/norm + down + up (`EXL3_HC_FUSED_DU=1`), wave-parallel HIP WMMA MoE router +
   softmax/top-8/dedup (`EXL3_MOE_ROUTER_FUSE=1`), W4A16 group-64 asymmetric INT4 DFlash2 drafter
-  (`EXL3_DFLASH_INT4=1`, `-100 MiB` VRAM vs INT8), overlapped multi-chunk PLE prefill prefetch + optional
-  `int8row` PLE sidecar (`EXL3_PLE_LOOKAHEAD=1`, `EXL3_PLE_INT8=auto`), single-launch GDN decode, deferred MoE
-  combine, and an RDNA4 top-k/top-p sampler.
+  (`EXL3_DFLASH_INT4=1`, `-100 MiB` VRAM vs INT8), 1-launch 5-layer DFlash2 context KV + per-layer query QK-norm/RoPE/KV-write
+  (`EXL3_DFLASH_KV_FUSE=1`), Octave `sparse_wmma` empty-split early exit (`EXL3_OCTAVE_EARLY_EXIT=1`, 1.93× at short
+  context), GDN prefill register-spill config prune (`EXL3_GDN_PRUNE_SPILL=1`), 4 upstream vLLM correctness backports
+  (`EXL3_UPSTREAM_FIXES=1`), overlapped multi-chunk PLE prefill prefetch + optional `int8row` PLE sidecar
+  (`EXL3_PLE_LOOKAHEAD=1`, `EXL3_PLE_INT8=auto`), single-launch GDN decode, deferred MoE combine, and an RDNA4
+  top-k/top-p sampler.
 - **256k context on 16 GB:** vLLM's Octave KV cache (3–4 bits per value) and HiSparse with attention K/V in host
   RAM, ported to AMD. An L2-scratch residency kernel replaces HiSparse's LDS tables, whose 64 KiB limit on RDNA4
   otherwise rules out MTP-3 and DFlash2 with host KV.
