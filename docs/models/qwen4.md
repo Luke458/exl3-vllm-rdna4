@@ -2,31 +2,31 @@
 
 Serve **Qwen4-35B-A3B** on one **AMD Radeon RX 9070 XT (gfx1201, 16 GB)** that also drives a desktop: an
 OpenAI-compatible vLLM server with reasoning, tool calls, 1 MP images and **256k-token context**. With native
-gfx1201 HIP WMMA fusions, fused DFlash2 Triton KV kernels, Octave `sparse_wmma` early-exit, and a `W4A16-g64`
-INT4 DFlash2 drafter, served 256k decode averages about **300 tok/s** on Unbound v2.0 (`2.99 bpw`, DFlash2 `N=6`,
-**12.9–13.1 ms/step**); baked-in MTP-3 averages **250 tok/s** (**12.2 ms/step**)
+gfx1201 HIP WMMA fusions, kernel patches `0001`–`0017`, fused DFlash2 Triton KV kernels, Octave `sparse_wmma`
+early-exit, and a `W4A16-g64` INT4 DFlash2 drafter, served 256k decode averages **295–304 tok/s** on `serve_bench.py`
+(**252–265 tok/s** across a 16-prompt diverse panel, **12.26–12.37 ms/step**) on Unbound v2.0 (`2.99 bpw`, DFlash2 `N=6`);
+baked-in MTP-3 runs at **12.00–12.05 ms/step** (**229 tok/s** `serve_bench.py` / **215–219 tok/s** 16-prompt panel)
 with no extra drafter, and prefill reads a 137k-token prompt at **~3,000 tok/s**.
 
 Launcher: `serve-qwen4.sh`. Per-kernel notes and history: [docs/QWEN4.md](../QWEN4.md).
 
 ## Benchmarks
 
-RX 9070 XT 16 GB: kernel patches `0001`–`0014` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
+RX 9070 XT 16 GB: kernel patches `0001`–`0017` + native gfx1201 HIP fusions (`EXL3_HC_FUSED_DU=1`,
 `EXL3_MOE_ROUTER_FUSE=1`, `EXL3_DFLASH_INT4=1`) + upstream vLLM backports (`EXL3_DFLASH_KV_FUSE=1`,
 `EXL3_OCTAVE_EARLY_EXIT=1`, `EXL3_DFLASH_SWA_PAGE_FIT=1`, `EXL3_GDN_PRUNE_SPILL=1`, `EXL3_UPSTREAM_FIXES=1`),
 vLLM `7f302bd`, Unbound v2.0 (`2.99 bpw` Option A, `7 bpw` shared, `8 bpw` QSA indexer, `19.37 GiB` INT8 PLE
 sidecar) and v1.1 (`2.92 bpw`), Octave KV cache (`octave_k3v4`). All profiles below serve the full 262,144-token
 context with attention K/V in pinned host RAM and prefix caching.
 
-**Current numbers** (2026-12-22, v2.0 checkpoint, kernel patches up to `0016`, `vllm_plugin/tools/serve_bench.py`: four fixed
-greedy prompts, 256 tokens, median of 3). The tables further down are older and used other prompts, so compare within a
-table only.
+**Current numbers** (2026-12-23, v2.0 checkpoint, kernel patches up to `0017`, warm PLE cache: `vllm_plugin/tools/serve_bench.py`
+4 fixed greedy prompts × 256 tokens median of 3, plus a 16-prompt diverse greedy panel × 200 tokens). The tables further down
+are older and used other prompts, so compare within a table only.
 
-| Profile | Drafter | Average | Step | Server VRAM |
-|---|---|---:|---:|---:|
-| **`vision-dflash2-n6-256k-host`** | incoai DFlash2 `N=6` | **300–304 tok/s** | 12.9–13.1 ms | 14,447 MiB |
-| `vision-dflash2-n6-256k-host` | RadixArk DFlash2 `N=6` | 300 tok/s | 12.8 ms | 14,447 MiB |
-| `vision-mtp3-256k-host` | baked-in MTP-3 | 250 tok/s | 12.2 ms | 14,517 MiB |
+| Profile | Drafter | `serve_bench.py` | 16-prompt panel (mean / agg) | Step (`serve_bench` / panel) | Server VRAM |
+|---|---|---:|---:|---:|---:|
+| **`vision-dflash2-n6-256k-host`** | DFlash2 `N=6` INT4 | **294.5 tok/s** *(math 428 / SQL 251)* | **264.6 / 251.8 tok/s** *(+3.8% vs `0016`)* | **12.37 / 12.26 ms** *(-0.46 ms)* | 14,449 MiB |
+| `vision-mtp3-256k-host` | baked-in MTP-3 | **229.2 tok/s** *(math 299 / SQL 205)* | **219.3 / 214.9 tok/s** *(+5.2% vs `0016`)* | **12.00 / 12.05 ms** *(-0.50 ms)* | 14,519 MiB |
 
 **Served 256k decode** (measured 2026-12-22 through the HTTP server: 4 greedy 256-token prompts — code, math,
 prose, SQL; `fdinfo` peak is over the 4-prompt run, budget/headroom include full 137k–256k + vision margin under
@@ -139,9 +139,10 @@ ones. `./serve-qwen4.sh --list` prints the rest with their VRAM budgets: GPU-onl
 ## How it works
 
 - **EXL3 kernels for RDNA4** ([`vllm_plugin/patches/exl3-fork/`](../../vllm_plugin/patches/exl3-fork), patches
-  `0001`–`0015` on a pinned ROCm port of ExLlamaV3): trellis decode tuned to RDNA4's issue rate, multi-row GEMV for
-  speculative verify windows, and fused MoE kernels for single tokens, verify windows of up to 16 tokens, and
-  whole prefill chunks (WMMA, exact fixed-point combine).
+  `0001`–`0017` on a pinned ROCm port of ExLlamaV3): trellis decode tuned to RDNA4's issue rate across 1–8 bpw (incl.
+  `alignbyte` 3/6-bit, zero-shift 8-bit, and `decode_3inst_8` 7-bit shared experts), adaptive/paired WMMA multi-row
+  GEMV for speculative verify windows, and DPP-swapped fused MoE kernels (`cnt >= 3` WMMA) for single tokens, verify
+  windows of up to 16 tokens, and whole prefill chunks (WMMA, exact fixed-point combine).
 - **Native gfx1201 HIP & Triton fusions** ([`vllm_plugin/exl3rocm/`](../../vllm_plugin/exl3rocm)): co-resident 64-WG HIP
   WMMA hyper-connection combine/norm + down + up (`EXL3_HC_FUSED_DU=1`), wave-parallel HIP WMMA MoE router +
   softmax/top-8/dedup (`EXL3_MOE_ROUTER_FUSE=1`), W4A16 group-64 asymmetric INT4 DFlash2 drafter

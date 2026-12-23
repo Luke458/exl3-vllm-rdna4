@@ -27,6 +27,16 @@ class FakeExt:
         C[:, :sum(s.shape[0] for s in svh)] = 3.0
         return True
 
+    def exl3_gemv_mrw_silu_mul(self, gate_up, B, C, suh, svh, K, mcg, mul1, counters, scratch):
+        self.calls.append(("mrw_silu_mul", gate_up.shape[0], gate_up.shape[1], scratch.numel()))
+        C[:, :svh.shape[0]] = 4.0
+        return True
+
+    def exl3_gemv_mrw_gate_mul(self, gate, A, B, C, suh, svh, K, mcg, mul1, counters, scratch):
+        self.calls.append(("mrw_gate_mul", A.shape[0], gate.stride(0), scratch.numel()))
+        C[:, :svh.shape[0]] = 5.0
+        return True
+
     def exl3_gemv_mr_fused_supported(self, *a):
         return True
 
@@ -95,3 +105,57 @@ def test_swiglu_prefill(monkeypatch):
     r = ops.exl3_linear(torch.nn.functional.silu(h[:, :1024]) * h[:, 1024:], td, sd, vd, 3, True, False)
     assert torch.equal(x, x0) and r.isfinite().all()
     assert (y.float() - r.float()).norm() < 2e-3 * r.float().norm()
+
+
+def test_mrw_fused_dispatch(monkeypatch):
+    fake = FakeExt()
+    monkeypatch.setattr(ops, "ext", lambda: fake)
+    monkeypatch.setattr(ops, "_mr_counters", {})
+    monkeypatch.setattr(ops, "_mrw_scratch", {})
+    t, su, sv = tensors(256, 384, 3)
+    layer = types.SimpleNamespace(
+        exl3_trellis_0=t, exl3_suh_0=su, exl3_svh_0=sv,
+        exl3_n=[384], exl3_K=[3], exl3_is_mcg=True, exl3_is_mul1=False,
+    )
+    assert not ops.mrw_fused_ok(layer, 2)
+    assert ops.mrw_fused_ok(layer, 8)
+    assert not ops.mrw_fused_ok(layer, 17)
+    y1 = ops.mrw_silu_mul(torch.ones(8, 512, dtype=torch.float16), layer)
+    assert y1.shape == (8, 384) and fake.calls[-1][:3] == ("mrw_silu_mul", 8, 512)
+    buf = torch.ones(8, 768, dtype=torch.float16)
+    y2 = ops.mrw_gate_mul(buf[:, 512:], torch.ones(8, 256, dtype=torch.float16), layer)
+    assert y2.shape == (8, 384) and fake.calls[-1][:3] == ("mrw_gate_mul", 8, 768)
+
+
+@gpu
+@pytest.mark.parametrize("K", range(1, 9))
+@pytest.mark.parametrize("m,k,n", [(3, 512, 384), (8, 1024, 640), (13, 640, 1280)])
+def test_mrw_silu_and_gate_mul(K, m, k, n):
+    if not hasattr(E, "exl3_gemv_mrw_silu_mul"):
+        pytest.skip("needs extension with patch 0017")
+    dev = "cuda"
+    tr, su, sv = tensors(k, n, K, dev, seed=K * 100 + m)
+    cnt = torch.zeros(4096, dtype=torch.int32, device=dev)
+    scratch = torch.empty(E.exl3_gemv_mrw_scratch(m, k, 1), dtype=torch.float16, device=dev)
+
+    # silu(gate) * up + down_proj
+    gu = torch.randn(m, 2 * k, dtype=torch.float16, device=dev) * 0.5
+    ref_in = (torch.nn.functional.silu(gu[:, :k].float()) * gu[:, k:].float()).half()
+    a = torch.full((m, n + 128), 7.0, dtype=torch.float16, device=dev)
+    b = torch.full((m, n + 128), 7.0, dtype=torch.float16, device=dev)
+    assert E.exl3_gemv_mr_fused(ref_in, [tr], a, [su], [sv], K, True, False, 1, cnt)
+    assert E.exl3_gemv_mrw_silu_mul(gu, tr, b, su, sv, K, True, False, cnt, scratch)
+    assert (b[:, n:] == 7.0).all() and not cnt.any()
+    assert (a[:, :n].float() - b[:, :n].float()).norm() < 2e-3 * a[:, :n].float().norm()
+
+    # sigmoid(strided gate) * x + o_proj
+    qkvg = torch.randn(m, 3 * k, dtype=torch.float16, device=dev) * 0.5
+    gate = qkvg[:, 2 * k:]
+    x = torch.randn(m, k, dtype=torch.float16, device=dev) * 0.5
+    ref_in2 = (torch.sigmoid(gate.float()).half() * x)
+    a.fill_(7.0)
+    b.fill_(7.0)
+    assert E.exl3_gemv_mr_fused(ref_in2, [tr], a, [su], [sv], K, True, False, 1, cnt)
+    assert E.exl3_gemv_mrw_gate_mul(gate, x, tr, b, su, sv, K, True, False, cnt, scratch)
+    assert (b[:, n:] == 7.0).all() and not cnt.any()
+    assert (a[:, :n].float() - b[:, :n].float()).norm() < 2e-3 * a[:, :n].float().norm()

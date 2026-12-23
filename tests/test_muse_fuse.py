@@ -60,3 +60,50 @@ def test_gate_mul():
     torch.manual_seed(0)
     g, x = (torch.randn(8, 4096 + 64, device="cuda").half() * 4 for _ in range(2))
     _close(muse_fuse.gate_mul(g, x), torch.sigmoid(g) * x)
+
+
+@gpu
+@pytest.mark.parametrize("rope", [False, True])
+@pytest.mark.parametrize("layout_5d", [False, True])
+def test_qk_norm_rope_cache(rope, layout_5d):
+    torch.manual_seed(1)
+    M, nq, nk, d, page, nblk = 8, 32, 2, 128, 16, 4
+    x = torch.randn(M, (nq + 2 * nk + nq) * d, device="cuda").half() * 4
+    pos = torch.randint(0, 2000, (M,), device="cuda")
+    ang = torch.arange(2000, device="cuda")[:, None] / 1e4 ** (torch.arange(0, d, 2, device="cuda") / d)
+    rope_cache = torch.cat([ang.cos(), ang.sin()], -1).half()
+    slots = torch.tensor([0, 5, 16, 31, -1, 40, 41, 63], dtype=torch.int64, device="cuda")
+
+    q_ref, k_ref = muse_fuse.qk_norm_rope(
+        x, nq, nk, d, 0.7, 1e-5, NS(_match_cos_sin_cache_dtype=lambda _: rope_cache) if rope else None, pos
+    )
+    v_ref = x[:, (nq + nk) * d:(nq + 2 * nk) * d].view(M, nk, d)
+    k_ref_v = k_ref.view(M, nk, d)
+
+    if layout_5d:
+        kv = torch.zeros((2, nblk, page, nk, d), dtype=torch.float16, device="cuda")
+        bs, hs, ts, kvs = kv.stride(1), kv.stride(3), kv.stride(2), kv.stride(0)
+    else:
+        kv = torch.zeros((nblk, page, nk, 2 * d), dtype=torch.float16, device="cuda")
+        bs, hs, ts, kvs = kv.stride(0), kv.stride(2), kv.stride(1), d
+
+    q_out = torch.empty((M, nq * d), dtype=torch.float16, device="cuda")
+    muse_fuse._kernels()[3][(M, nq + nk)](
+        x, q_out, rope_cache, pos, slots, kv,
+        M, int(slots.numel()), int(x.stride(0)), int(q_out.stride(0)),
+        bs, hs, ts, kvs,
+        0.7, 1e-5,
+        NQ=nq, NK=nk, DIM=d, PAGE=page, ROPE=rope,
+        num_warps=2,
+    )
+    _close(q_out, q_ref, ulp=1e-4)
+    for r, sl in enumerate(slots.tolist()):
+        if sl < 0:
+            continue
+        blk, off = divmod(sl, page)
+        if layout_5d:
+            _close(kv[0, blk, off], k_ref_v[r], ulp=1e-4)
+            _close(kv[1, blk, off], v_ref[r], ulp=1e-4)
+        else:
+            _close(kv[blk, off, :, :d], k_ref_v[r], ulp=1e-4)
+            _close(kv[blk, off, :, d:], v_ref[r], ulp=1e-4)

@@ -1,0 +1,915 @@
+0017: RDNA4 dequant trim (1..8 bpw), adaptive/paired exl3_mrw_dot (+ fused had_in), and DPP MoE segment WMMA (cnt >= 3)
+
+- exl3_dq_rdna.hip.h: remove dead & 0xffff masks and ubfe under EXL3_MCG_ASM (decode_3inst_8 ignores upper 16 bits);
+  full-rate alignbyte + VOP2 shifts at 3 and 6 bits; zero-shift at 8 bits; 1-shift at 5 bits; dq2x4 via decode_3inst_8
+  at 7 bits (halves 64-bit shifts and replaces quarter-rate v_mul_lo_u32 on Qwen4 shared experts / MTP).
+- exl3_gemv_mrw_rdna.hip{.h}: pair consecutive tiles in exl3_mrw_dot (hides inline-asm decode->swap->wmma hazards),
+  shape-adaptive (W, CT, NT) layout ((4,2,2) wide 576..4095 tiles, (8,1,1) narrow <576 tiles, (4,1,1) lm_head),
+  plus fused exl3_gemv_mrw_silu_mul / exl3_gemv_mrw_gate_mul.
+- exl3_mgemv_rdna.hip: replace 4 ds_bpermute + 8 selects in exl3_moe_seg_kernel WMMA path with 4 zero-LDS
+  v_cndmask_b32_e64_dpp + 2-tile pairing, and lower WMMA threshold from cnt >= 5 to cnt >= 3 (drops MODE=4,
+  256 -> 230 VGPRs, -12..17% on Qwen4 MoE).
+
+diff --git a/exllamav3/exllamav3_ext/bindings.cpp b/exllamav3/exllamav3_ext/bindings.cpp
+index 5448425..051f02a 100644
+--- a/exllamav3/exllamav3_ext/bindings.cpp
++++ b/exllamav3/exllamav3_ext/bindings.cpp
+@@ -171,6 +171,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+     m.attr("EXL3_GEMV_MR_FUSED_HETERO") = true;
+     m.def("exl3_gemv_mrw_scratch", &exl3_gemv_mrw_scratch, "exl3_gemv_mrw_scratch");
+     m.def("exl3_gemv_mrw", &exl3_gemv_mrw, "exl3_gemv_mrw");
++    m.def("exl3_gemv_mrw_silu_mul", &exl3_gemv_mrw_silu_mul, "exl3_gemv_mrw_silu_mul");
++    m.def("exl3_gemv_mrw_gate_mul", &exl3_gemv_mrw_gate_mul, "exl3_gemv_mrw_gate_mul");
+     m.def("exl3_mgemv_dedup", &exl3_mgemv_dedup, "exl3_mgemv_dedup");
+     m.def("exl3_mgemv_dedup_shared_supported", &exl3_mgemv_dedup_shared_supported, "exl3_mgemv_dedup_shared_supported");
+     m.def("exl3_mgemv_dedup_shared_max_t", &exl3_mgemv_dedup_shared_max_t, "exl3_mgemv_dedup_shared_max_t");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+index aef099a..5ca09fd 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
++++ b/exllamav3/exllamav3_ext/quant/exl3_gemv_mr.cuh
+@@ -76,6 +76,36 @@ bool exl3_gemv_mrw
+     at::Tensor& scratch
+ );
+ 
++// patch 0017: fused silu(gate)*up + had_in and sigmoid(gate)*x + had_in
++bool exl3_gemv_mrw_silu_mul
++(
++    const at::Tensor& gate_up,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& svh,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters,
++    at::Tensor& scratch
++);
++
++bool exl3_gemv_mrw_gate_mul
++(
++    const at::Tensor& gate,
++    const at::Tensor& A,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& svh,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters,
++    at::Tensor& scratch
++);
++
+ // Deduplicated multi-token MoE GEMV (1 <= T <= 8, mcg or mul1, fp16 or fp32 C).
+ bool exl3_mgemv_dedup
+ (
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
+index 7ef33c7..6790804 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_dq_rdna.hip.h
+@@ -97,7 +97,7 @@ __device__ __forceinline__ half2 dq2(P ptr, int t_offset)
+     return decode_3inst_2<cb>(w0, w1);
+ }
+ 
+-template <int bits, typename P>
++template <int bits, int cb = 0, typename P>
+ __device__ __forceinline__ void dq4_windows(P ptr, int t_offset, uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3)
+ {
+     int b0 = (t_offset + 257) * bits - 16;      // start of first word
+@@ -109,6 +109,38 @@ __device__ __forceinline__ void dq4_windows(P ptr, int t_offset, uint32_t& w0, u
+ 
+     uint32_t a = ptr[(uint32_t) i0 % (uint32_t) (bits * 256 / 32)];
+     uint32_t b = ptr[(uint32_t) i2 % (uint32_t) (bits * 256 / 32)];
++#if EXL3_MCG_ASM
++    if constexpr (cb == 1 && bits == 8)
++    {
++        // patch 0017: for 4-aligned t_offset at 8 bits, s2 == 0 always (0 64-bit shifts, 0 masks)
++        w3 = b;
++        w2 = b >> 8;
++        w1 = b >> 16;
++        w0 = __builtin_amdgcn_alignbit(a, b, 24);
++        return;
++    }
++    if constexpr (cb == 1 && bits == 6)
++    {
++        // patch 0017: for 4-aligned t_offset at 6 bits, s2 in {0, 8, 16, 24} always (alignbyte + VOP2 shifts)
++        const uint32_t lo = __builtin_amdgcn_alignbyte(a, b, (uint32_t) s2 >> 3);
++        const uint32_t hi = a >> (uint32_t) s2;
++        w3 = lo;
++        w2 = lo >> 6;
++        w1 = lo >> 12;
++        w0 = __builtin_amdgcn_alignbit(hi, lo, 18);
++        return;
++    }
++    if constexpr (cb == 1 && bits == 5)
++    {
++        // patch 0017: 3*5 + 16 = 31 <= 32, so one shift holds all 4 windows; decode_3inst_8 ignores upper 16 bits
++        const uint32_t p = fshift(b, a, s2);
++        w3 = p;
++        w2 = p >> 5;
++        w1 = p >> 10;
++        w0 = p >> 15;
++        return;
++    }
++#endif
+     // patch 0007: two 64-bit shifts (half-rate ops), each window pair cut by v_bfe_u32 (bits + 16 <= 32)
+     const uint32_t p = fshift(b, a, s2);
+     const uint32_t q = fshift(b, a, s2 + bits * 2);
+@@ -123,8 +155,33 @@ template <int bits, int cb, typename P>
+ __device__ __forceinline__ void dq4x2(P ptr, int t_offset, FragB& frag0, FragB& frag1)
+ {
+     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+-    dq4_windows<bits>(ptr, t_offset, w0, w1, w2, w3);
+-    dq4_windows<bits>(ptr, t_offset + 4, w4, w5, w6, w7);
++    dq4_windows<bits, cb>(ptr, t_offset, w0, w1, w2, w3);
++    dq4_windows<bits, cb>(ptr, t_offset + 4, w4, w5, w6, w7);
++    decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
++}
++
++// patch 0017: four 2-window groups (7-bit) decoded via decode_3inst_8 (4 shifts instead of 8, full-rate u16 MAD hash)
++template <int bits, int cb, typename P>
++__device__ __forceinline__ void dq2x4(P ptr, int t_offset, FragB& frag0, FragB& frag1)
++{
++    auto pair_win = [&](const int off, uint32_t& w0, uint32_t& w1)
++    {
++        const int b0 = (t_offset + off + 257) * bits - 16;
++        const int b2 = b0 + bits + 16;
++        const int i0 = b0 / 32;
++        const int i2 = (b2 - 1) / 32;
++        const int s2 = (i2 + 1) * 32 - b2;
++        const uint32_t a = ptr[(uint32_t) i0 % (uint32_t) (bits * 256 / 32)];
++        const uint32_t b = ptr[(uint32_t) i2 % (uint32_t) (bits * 256 / 32)];
++        const uint32_t p = fshift(b, a, s2);
++        w1 = p;
++        w0 = p >> bits;
++    };
++    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
++    pair_win(0, w0, w1);
++    pair_win(2, w2, w3);
++    pair_win(4, w4, w5);
++    pair_win(6, w6, w7);
+     decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
+ }
+ 
+@@ -212,17 +269,36 @@ __device__ __forceinline__ void dq8(P ptr, int t_offset, FragB& frag0, FragB& fr
+     }
+     if constexpr (align == 4)
+     {
+-        // patch 0007: v_bfe_u32 per window (3 * bits + 16 <= 32), not shift then mask
+-        const uint32_t p = fshift(b, a, s2);
+-        const uint32_t q = fshift(b, a, s2 + bits * 4);
+-        w7 = __builtin_amdgcn_ubfe(p, 0, 16);
+-        w6 = __builtin_amdgcn_ubfe(p, bits, 16);
+-        w5 = __builtin_amdgcn_ubfe(p, bits * 2, 16);
+-        w4 = __builtin_amdgcn_ubfe(p, bits * 3, 16);
+-        w3 = __builtin_amdgcn_ubfe(q, 0, 16);
+-        w2 = __builtin_amdgcn_ubfe(q, bits, 16);
+-        w1 = __builtin_amdgcn_ubfe(q, bits * 2, 16);
+-        w0 = __builtin_amdgcn_ubfe(q, bits * 3, 16);
++#if EXL3_MCG_ASM
++        if constexpr (cb == 1 && bits == 3)
++        {
++            // patch 0017: for 8-aligned t_offset at 3 bits, s2 in {0, 8, 16, 24}: full-rate alignbyte + VOP2 shifts, no masks
++            const uint32_t lo = __builtin_amdgcn_alignbyte(a, b, (uint32_t) s2 >> 3);
++            const uint32_t hi = a >> (uint32_t) s2;
++            w7 = lo;
++            w6 = lo >> 3;
++            w5 = lo >> 6;
++            w4 = lo >> 9;
++            w3 = lo >> 12;
++            w2 = lo >> 15;
++            w1 = __builtin_amdgcn_alignbit(hi, lo, 18);
++            w0 = __builtin_amdgcn_alignbit(hi, lo, 21);
++        }
++        else
++#endif
++        {
++            // patch 0007: v_bfe_u32 per window (3 * bits + 16 <= 32), not shift then mask
++            const uint32_t p = fshift(b, a, s2);
++            const uint32_t q = fshift(b, a, s2 + bits * 4);
++            w7 = __builtin_amdgcn_ubfe(p, 0, 16);
++            w6 = __builtin_amdgcn_ubfe(p, bits, 16);
++            w5 = __builtin_amdgcn_ubfe(p, bits * 2, 16);
++            w4 = __builtin_amdgcn_ubfe(p, bits * 3, 16);
++            w3 = __builtin_amdgcn_ubfe(q, 0, 16);
++            w2 = __builtin_amdgcn_ubfe(q, bits, 16);
++            w1 = __builtin_amdgcn_ubfe(q, bits * 2, 16);
++            w0 = __builtin_amdgcn_ubfe(q, bits * 3, 16);
++        }
+     }
+     if constexpr (align == 8)
+     {
+@@ -247,6 +323,15 @@ __device__ __forceinline__ void dq8_aligned_4bits(P ptr, int t_offset, FragB& fr
+     a = ptr[i0];
+     b = ptr[i1];
+     FSHF_IMM(s, b, a, 20);
++#if EXL3_MCG_ASM
++    if constexpr (cb == 1)
++    {
++        w7 = b; w6 = b >> 4; w5 = b >> 8; w4 = b >> 12; w3 = b >> 16;
++        w2 = s; w1 = s >> 4; w0 = s >> 8;
++        decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
++        return;
++    }
++#endif
+     w7 = b & 0xffff;
+     BFE16_IMM(w6, b, 4);
+     BFE16_IMM(w5, b, 8);
+@@ -267,6 +352,14 @@ __device__ __forceinline__ void dq8_aligned_2bits(P ptr, int t_offset, FragB& fr
+     a = ptr[i0];
+     b = ptr[i1];
+     b = fshift(b, a, ((~t_offset) & 8) << 1);
++#if EXL3_MCG_ASM
++    if constexpr (cb == 1)
++    {
++        w7 = b; w6 = b >> 2; w5 = b >> 4; w4 = b >> 6; w3 = b >> 8; w2 = b >> 10; w1 = b >> 12; w0 = b >> 14;
++        decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
++        return;
++    }
++#endif
+     w7 = b & 0xffff;
+     BFE16_IMM(w6, b, 2);
+     BFE16_IMM(w5, b, 4);
+@@ -287,6 +380,14 @@ __device__ __forceinline__ void dq8_aligned_1bit(P ptr, int t_offset, FragB& fra
+     a = ptr[i0];
+     b = ptr[i1];
+     b = fshift(b, a, ((~t_offset) & 24));
++#if EXL3_MCG_ASM
++    if constexpr (cb == 1)
++    {
++        w7 = b; w6 = b >> 1; w5 = b >> 2; w4 = b >> 3; w3 = b >> 4; w2 = b >> 5; w1 = b >> 6; w0 = b >> 7;
++        decode_3inst_8<cb>(w0, w1, w2, w3, w4, w5, w6, w7, frag0[0], frag0[1], frag1[0], frag1[1]);
++        return;
++    }
++#endif
+     w7 = b & 0xffff;
+     BFE16_IMM(w6, b, 1);
+     BFE16_IMM(w5, b, 2);
+@@ -346,6 +447,13 @@ __device__ __forceinline__ void dq_dispatch(P ptr, int idx, FragB& frag0, FragB&
+     }
+     else if constexpr (bits == 7)
+     {
++#if EXL3_MCG_ASM
++        if constexpr (cb == 1)
++        {
++            dq2x4<bits, cb>(ptr, idx, frag0, frag1);
++            return;
++        }
++#endif
+         dq2x2<bits, cb>(ptr, idx, frag0);
+         dq2x2<bits, cb>(ptr, idx + 4, frag1);
+     }
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip
+index ac25323..9aab73a 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip
+@@ -1,4 +1,5 @@
+-// patch 0015 host side: launches exl3_mrw_had_in + exl3_mrw_dot (see exl3_gemv_mrw_rdna.hip.h). mcg codebook, 1..8 bits.
++// patch 0015 + 0017 host side: launches exl3_mrw_had_in (or fused silu_mul / gate_mul) + adaptive exl3_mrw_dot.
++// mcg codebook, 1..8 bits.
+ #include <cuda_fp16.h>
+ #include <c10/cuda/CUDAGuard.h>
+ #include <ATen/cuda/CUDAContext.h>
+@@ -8,16 +9,50 @@
+ #include "../../quant/exl3_gemv_mr.cuh"
+ #include "exl3_gemv_mrw_rdna.hip.h"
+ 
+-// One column tile per block, 4 warps splitting K: fastest or within 3% of it on every Muse layer shape
+-#define EXL3_MRW_W 4
++// patch 0017: shape-adaptive (W, CT, NT) layout tuned on gfx1201 across Muse Glimmer (3b/6b) and Qwen4 (6b/8b):
++//   layout 2: W=4, CT=2, NT=2 (wide 576..4095 tiles: halves A L2 reads, e.g. gate_up, qkvz, qsa_qkv)
++//   layout 1: W=8, CT=1, NT=1 (narrow <576 tiles: saturates 64 CUs, e.g. down, attn, o, out, qsa_o, idx_qk)
++//   layout 0: W=4, CT=1, NT=1 (very wide >=4096 tiles: lm_head)
++static int pick_mrw_layout(int tiles, int k)
++{
++    if (tiles >= 576 && tiles < 4096) return 2;
++    if (tiles < 576 && k >= 128) return 1;
++    return 0;
++}
+ 
+ template <int bits>
+-static void launch_mrw(int blocks, size_t smem, const Exl3MrwArgs& a, cudaStream_t stream)
++static void launch_mrw_dot(int layout, int tiles, const Exl3MrwArgs& a, cudaStream_t stream)
+ {
+-    auto had = exl3_mrw_had_in;
+-    auto dot = exl3_mrw_dot<bits, 1, EXL3_MRW_W, 1, 1>;
+-    hipLaunchKernelGGL(had, dim3((a.n_groups * a.m * (a.k / 128) + 7) / 8), dim3(256), 0, stream, a);
+-    hipLaunchKernelGGL(dot, dim3(blocks), dim3(EXL3_MRW_W * 32), smem, stream, a);
++    if (layout == 2)
++    {
++        const size_t smem = (size_t) 4 * a.m * 32 * sizeof(float);
++        hipLaunchKernelGGL((exl3_mrw_dot<bits, 1, 4, 2, 2>), dim3(tiles / 2), dim3(4 * 32), smem, stream, a);
++    }
++    else if (layout == 1)
++    {
++        const size_t smem = (size_t) 8 * a.m * 16 * sizeof(float);
++        hipLaunchKernelGGL((exl3_mrw_dot<bits, 1, 8, 1, 1>), dim3(tiles), dim3(8 * 32), smem, stream, a);
++    }
++    else
++    {
++        const size_t smem = (size_t) 4 * a.m * 16 * sizeof(float);
++        hipLaunchKernelGGL((exl3_mrw_dot<bits, 1, 4, 1, 1>), dim3(tiles), dim3(4 * 32), smem, stream, a);
++    }
++}
++
++static void dispatch_mrw_dot(int K, int layout, int tiles, const Exl3MrwArgs& a, cudaStream_t stream)
++{
++    switch (K)
++    {
++        case 1: launch_mrw_dot<1>(layout, tiles, a, stream); break;
++        case 2: launch_mrw_dot<2>(layout, tiles, a, stream); break;
++        case 3: launch_mrw_dot<3>(layout, tiles, a, stream); break;
++        case 4: launch_mrw_dot<4>(layout, tiles, a, stream); break;
++        case 5: launch_mrw_dot<5>(layout, tiles, a, stream); break;
++        case 6: launch_mrw_dot<6>(layout, tiles, a, stream); break;
++        case 7: launch_mrw_dot<7>(layout, tiles, a, stream); break;
++        default: launch_mrw_dot<8>(layout, tiles, a, stream); break;
++    }
+ }
+ 
+ int64_t exl3_gemv_mrw_scratch(int m, int k, int groups)
+@@ -62,6 +97,10 @@ bool exl3_gemv_mrw
+     const at::cuda::OptionalCUDAGuard device_guard(A.device());
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+ 
++    const int tiles = total_n / 16;
++    const int layout = pick_mrw_layout(tiles, k);
++    const int CT = (layout == 2) ? 2 : 1;
++
+     Exl3MrwArgs a {};
+     a.A = (const half*) A.data_ptr();
+     a.counters = (int*) counters.data_ptr();
+@@ -78,22 +117,114 @@ bool exl3_gemv_mrw
+         a.suh[i] = (const half*) suh[i].data_ptr();
+         a.svh[i] = (const half*) svh[i].data_ptr();
+         a.size_n[i] = ni;
+-        a.blk_off[i] = col / 16;
++        a.blk_off[i] = col / (16 * CT);
+         a.ctr_off[i] = col / 128;
+         col += ni;
+     }
+-    const int blocks = total_n / 16;
+-    const size_t smem = (size_t) EXL3_MRW_W * m * 16 * sizeof(float);
+-    switch (K)
+-    {
+-        case 1: launch_mrw<1>(blocks, smem, a, stream); break;
+-        case 2: launch_mrw<2>(blocks, smem, a, stream); break;
+-        case 3: launch_mrw<3>(blocks, smem, a, stream); break;
+-        case 4: launch_mrw<4>(blocks, smem, a, stream); break;
+-        case 5: launch_mrw<5>(blocks, smem, a, stream); break;
+-        case 6: launch_mrw<6>(blocks, smem, a, stream); break;
+-        case 7: launch_mrw<7>(blocks, smem, a, stream); break;
+-        default: launch_mrw<8>(blocks, smem, a, stream); break;
+-    }
++    hipLaunchKernelGGL(exl3_mrw_had_in, dim3((a.n_groups * a.m * (a.k / 128) + 7) / 8), dim3(256), 0, stream, a);
++    dispatch_mrw_dot(K, layout, tiles, a, stream);
++    return true;
++}
++
++bool exl3_gemv_mrw_silu_mul
++(
++    const at::Tensor& gate_up,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& svh,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters,
++    at::Tensor& scratch
++)
++{
++    if (gate_up.dim() != 2 || !gate_up.is_contiguous()) return false;
++    const int m = (int) gate_up.size(0);
++    const int k2 = (int) gate_up.size(1);
++    if (k2 & 1) return false;
++    const int k = k2 / 2;
++    const int n = (int) svh.size(0);
++    if (!(m >= 2 && m <= 16 && K >= 1 && K <= 8 && mcg && !mul1 && k % 128 == 0 && n > 0 && n % 128 == 0)) return false;
++    TORCH_CHECK(gate_up.scalar_type() == at::kHalf && C.scalar_type() == at::kHalf && scratch.scalar_type() == at::kHalf,
++                "exl3_gemv_mrw_silu_mul: fp16 only");
++    TORCH_CHECK(C.dim() == 2 && C.size(0) == m && C.stride(-1) == 1 && C.size(1) >= n,
++                "exl3_gemv_mrw_silu_mul: C shape");
++    TORCH_CHECK(B.size(0) * 16 == k && B.size(1) * 16 == n && B.size(2) == 16 * K && suh.size(0) == k,
++                "exl3_gemv_mrw_silu_mul: tensor shapes");
++    TORCH_CHECK(counters.scalar_type() == at::kInt && counters.is_contiguous() && counters.numel() >= n / 128,
++                "exl3_gemv_mrw_silu_mul: counters too small");
++    TORCH_CHECK(scratch.is_contiguous() && scratch.numel() >= exl3_gemv_mrw_scratch(m, k, 1),
++                "exl3_gemv_mrw_silu_mul: scratch too small");
++    const at::cuda::OptionalCUDAGuard device_guard(gate_up.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const int tiles = n / 16;
++    const int layout = pick_mrw_layout(tiles, k);
++    Exl3MrwArgs a {};
++    a.A = (const half*) gate_up.data_ptr();
++    a.counters = (int*) counters.data_ptr();
++    a.n_groups = 1; a.m = m; a.k = k; a.ldc = (int) C.stride(0); a.R = m <= 8 ? 8 : 16;
++    a.B[0] = (const uint16_t*) B.data_ptr();
++    a.Ah[0] = (half*) scratch.data_ptr();
++    a.C[0] = (half*) C.data_ptr();
++    a.suh[0] = (const half*) suh.data_ptr();
++    a.svh[0] = (const half*) svh.data_ptr();
++    a.size_n[0] = n;
++    hipLaunchKernelGGL(exl3_mrw_had_in_silu_mul, dim3((m * (k / 128) + 7) / 8), dim3(256), 0, stream, a);
++    dispatch_mrw_dot(K, layout, tiles, a, stream);
++    return true;
++}
++
++bool exl3_gemv_mrw_gate_mul
++(
++    const at::Tensor& gate,
++    const at::Tensor& A,
++    const at::Tensor& B,
++    at::Tensor& C,
++    const at::Tensor& suh,
++    const at::Tensor& svh,
++    int K,
++    bool mcg,
++    bool mul1,
++    at::Tensor& counters,
++    at::Tensor& scratch
++)
++{
++    if (gate.dim() != 2 || A.dim() != 2 || gate.stride(1) != 1 || !A.is_contiguous()) return false;
++    const int m = (int) A.size(0);
++    const int k = (int) A.size(1);
++    const int n = (int) svh.size(0);
++    if (gate.size(0) != m || gate.size(1) != k) return false;
++    if (!(m >= 2 && m <= 16 && K >= 1 && K <= 8 && mcg && !mul1 && k % 128 == 0 && n > 0 && n % 128 == 0)) return false;
++    TORCH_CHECK(gate.scalar_type() == at::kHalf && A.scalar_type() == at::kHalf && C.scalar_type() == at::kHalf && scratch.scalar_type() == at::kHalf,
++                "exl3_gemv_mrw_gate_mul: fp16 only");
++    TORCH_CHECK(C.dim() == 2 && C.size(0) == m && C.stride(-1) == 1 && C.size(1) >= n,
++                "exl3_gemv_mrw_gate_mul: C shape");
++    TORCH_CHECK(B.size(0) * 16 == k && B.size(1) * 16 == n && B.size(2) == 16 * K && suh.size(0) == k,
++                "exl3_gemv_mrw_gate_mul: tensor shapes");
++    TORCH_CHECK(counters.scalar_type() == at::kInt && counters.is_contiguous() && counters.numel() >= n / 128,
++                "exl3_gemv_mrw_gate_mul: counters too small");
++    TORCH_CHECK(scratch.is_contiguous() && scratch.numel() >= exl3_gemv_mrw_scratch(m, k, 1),
++                "exl3_gemv_mrw_gate_mul: scratch too small");
++    const at::cuda::OptionalCUDAGuard device_guard(A.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    const int tiles = n / 16;
++    const int layout = pick_mrw_layout(tiles, k);
++    Exl3MrwArgs a {};
++    a.A = (const half*) A.data_ptr();
++    a.G = (const half*) gate.data_ptr();
++    a.counters = (int*) counters.data_ptr();
++    a.n_groups = 1; a.m = m; a.k = k; a.ldc = (int) C.stride(0); a.ldg = (int) gate.stride(0); a.R = m <= 8 ? 8 : 16;
++    a.B[0] = (const uint16_t*) B.data_ptr();
++    a.Ah[0] = (half*) scratch.data_ptr();
++    a.C[0] = (half*) C.data_ptr();
++    a.suh[0] = (const half*) suh.data_ptr();
++    a.svh[0] = (const half*) svh.data_ptr();
++    a.size_n[0] = n;
++    hipLaunchKernelGGL(exl3_mrw_had_in_gate_mul, dim3((m * (k / 128) + 7) / 8), dim3(256), 0, stream, a);
++    dispatch_mrw_dot(K, layout, tiles, a, stream);
+     return true;
+ }
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip.h b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip.h
+index 2bd96a2..d95e107 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip.h
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_mrw_rdna.hip.h
+@@ -28,14 +28,37 @@ struct Exl3MrwArgs
+     half* C[EXL3_MRW_MAX_GROUPS];
+     const half* suh[EXL3_MRW_MAX_GROUPS];
+     const half* svh[EXL3_MRW_MAX_GROUPS];
+-    const half* A;                            // [m][k]
++    const half* A;                            // [m][k] (or [m][2k] for silu_mul)
++    const half* G;                            // gate_mul: gate [m][k] with row stride ldg
+     int* counters;
+     int size_n[EXL3_MRW_MAX_GROUPS];
+     int blk_off[EXL3_MRW_MAX_GROUPS];
+     int ctr_off[EXL3_MRW_MAX_GROUPS];
+-    int n_groups, m, k, ldc, R;               // R: rows per A fragment set, 8 (m <= 8) or 16
++    int n_groups, m, k, ldc, ldg, R;          // R: rows per A fragment set, 8 (m <= 8) or 16
+ };
+ 
++__device__ __forceinline__ void exl3_mrw_had_store(half4 v, const half4 sc, half* __restrict__ Ah,
++                                                   const int c, const int row, const int R, const int t)
++{
++    v.x = __hmul2(v.x, sc.x);
++    v.y = __hmul2(v.y, sc.y);
++    const float v0 = __half2float(__low2half(v.x)), v1 = __half2float(__high2half(v.x));
++    const float v2 = __half2float(__low2half(v.y)), v3 = __half2float(__high2half(v.y));
++    const float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
++    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
++    shuffle_had_f4x32(h0, h1, h2, h3, t);
++    constexpr float rs = 0.088388347648f;
++    half2* base = reinterpret_cast<half2*>(Ah) + (size_t) (c * 8 + (t >> 2)) * 8 * R + row * 4;
++    // this lane's two k pairs q = 2 * (t & 3) + {0, 1}: k set j = q & 3, upper = q >> 2
++    #pragma unroll
++    for (int i = 0; i < 2; ++i)
++    {
++        const int q = 2 * (t & 3) + i, j = q & 3;
++        base[(j >> 1) * 4 * R + (j & 1) * 2 + (q >> 2)] = i ? __floats2half2_rn(h2 * rs, h3 * rs)
++                                                            : __floats2half2_rn(h0 * rs, h1 * rs);
++    }
++}
++
+ __global__ __launch_bounds__(256) __attribute__((amdgpu_flat_work_group_size(256, 256)))
+ void exl3_mrw_had_in(const Exl3MrwArgs p)
+ {
+@@ -47,25 +70,54 @@ void exl3_mrw_had_in(const Exl3MrwArgs p)
+     const int g = w / (p.m * nc);
+     const int rc = w - g * p.m * nc;
+     const int row = rc / nc, c = rc - row * nc;
+-    half4 v = ((const half4*) (p.A + (size_t) row * p.k + c * 128))[t];
++    const half4 v = ((const half4*) (p.A + (size_t) row * p.k + c * 128))[t];
+     const half4 sc = ((const half4*) (p.suh[g] + c * 128))[t];
+-    v.x = __hmul2(v.x, sc.x);
+-    v.y = __hmul2(v.y, sc.y);
+-    const float v0 = __half2float(__low2half(v.x)), v1 = __half2float(__high2half(v.x));
+-    const float v2 = __half2float(__low2half(v.y)), v3 = __half2float(__high2half(v.y));
+-    const float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
+-    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
+-    shuffle_had_f4x32(h0, h1, h2, h3, t);
+-    constexpr float rs = 0.088388347648f;
+-    half2* base = reinterpret_cast<half2*>(p.Ah[g]) + (size_t) (c * 8 + (t >> 2)) * 8 * p.R + row * 4;
+-    // this lane's two k pairs q = 2 * (t & 3) + {0, 1}: k set j = q & 3, upper = q >> 2
+-    #pragma unroll
+-    for (int i = 0; i < 2; ++i)
+-    {
+-        const int q = 2 * (t & 3) + i, j = q & 3;
+-        base[(j >> 1) * 4 * p.R + (j & 1) * 2 + (q >> 2)] = i ? __floats2half2_rn(h2 * rs, h3 * rs)
+-                                                              : __floats2half2_rn(h0 * rs, h1 * rs);
+-    }
++    exl3_mrw_had_store(v, sc, p.Ah[g], c, row, p.R, t);
++}
++
++// patch 0017: fused silu(gate) * up + input Hadamard for down_proj (A is contiguous [m, 2k], n_groups == 1)
++__global__ __launch_bounds__(256) __attribute__((amdgpu_flat_work_group_size(256, 256)))
++void exl3_mrw_had_in_silu_mul(const Exl3MrwArgs p)
++{
++    const int t = threadIdx.x & 31;
++    const int w = __builtin_amdgcn_readfirstlane(blockIdx.x * 8 + (threadIdx.x >> 5));
++    const int nc = p.k / 128;
++    if (w >= p.m * nc) return;
++    const int row = w / nc, c = w - row * nc;
++    const half* rbase = p.A + (size_t) row * (2 * p.k) + c * 128;
++    const half4 vg = ((const half4*) rbase)[t];
++    const half4 vu = ((const half4*) (rbase + p.k))[t];
++    const float g0 = __half2float(__low2half(vg.x)), g1 = __half2float(__high2half(vg.x));
++    const float g2 = __half2float(__low2half(vg.y)), g3 = __half2float(__high2half(vg.y));
++    const float u0 = __half2float(__low2half(vu.x)), u1 = __half2float(__high2half(vu.x));
++    const float u2 = __half2float(__low2half(vu.y)), u3 = __half2float(__high2half(vu.y));
++    half4 v;
++    v.x = __floats2half2_rn((g0 / (1.0f + __expf(-g0))) * u0, (g1 / (1.0f + __expf(-g1))) * u1);
++    v.y = __floats2half2_rn((g2 / (1.0f + __expf(-g2))) * u2, (g3 / (1.0f + __expf(-g3))) * u3);
++    const half4 sc = ((const half4*) (p.suh[0] + c * 128))[t];
++    exl3_mrw_had_store(v, sc, p.Ah[0], c, row, p.R, t);
++}
++
++// patch 0017: fused sigmoid(gate) * x + input Hadamard for o_proj (G [m, k] stride ldg, A [m, k] contiguous, n_groups == 1)
++__global__ __launch_bounds__(256) __attribute__((amdgpu_flat_work_group_size(256, 256)))
++void exl3_mrw_had_in_gate_mul(const Exl3MrwArgs p)
++{
++    const int t = threadIdx.x & 31;
++    const int w = __builtin_amdgcn_readfirstlane(blockIdx.x * 8 + (threadIdx.x >> 5));
++    const int nc = p.k / 128;
++    if (w >= p.m * nc) return;
++    const int row = w / nc, c = w - row * nc;
++    const half4 vg = ((const half4*) (p.G + (size_t) row * p.ldg + c * 128))[t];
++    const half4 vx = ((const half4*) (p.A + (size_t) row * p.k + c * 128))[t];
++    const float g0 = __half2float(__low2half(vg.x)), g1 = __half2float(__high2half(vg.x));
++    const float g2 = __half2float(__low2half(vg.y)), g3 = __half2float(__high2half(vg.y));
++    const half2 s01 = __floats2half2_rn(1.0f / (1.0f + __expf(-g0)), 1.0f / (1.0f + __expf(-g1)));
++    const half2 s23 = __floats2half2_rn(1.0f / (1.0f + __expf(-g2)), 1.0f / (1.0f + __expf(-g3)));
++    half4 v;
++    v.x = __hmul2(s01, vx.x);
++    v.y = __hmul2(s23, vx.y);
++    const half4 sc = ((const half4*) (p.suh[0] + c * 128))[t];
++    exl3_mrw_had_store(v, sc, p.Ah[0], c, row, p.R, t);
+ }
+ 
+ // b[0..1] = odd lane ? y of lane ^ 1 : x;  b[2..3] = odd lane ? y : x of lane ^ 1. All lanes must be active.
+@@ -111,7 +163,7 @@ void exl3_mrw_dot(const Exl3MrwArgs p)
+ 
+     const int n = lane & 15, h = lane >> 4;
+     const int toff = ((((lane >> 1) & 7) << 2) | (h << 1) | (lane & 1)) << 3;
+-    // 3 bits: the right shift that aligns this lane's last window, as in dq8
++    // 3 bits: precompute byte-aligned shift once outside the K loop
+     const int end3 = (toff + 257) * 3 + 21;
+     const uint32_t shift3 = (uint32_t) (((end3 - 1) / 32 + 1) * 32 - end3);
+     const uint32_t aoff = (uint32_t) (h * p.R + (n & (p.R - 1))) * 16u;
+@@ -141,34 +193,62 @@ void exl3_mrw_dot(const Exl3MrwArgs p)
+         }
+         __builtin_amdgcn_sched_barrier(0);
+     };
++    auto decode_w = [&](const uint32_t* w, uint32_t& x0, uint32_t& x1, uint32_t& y0, uint32_t& y1)
++    {
++        FragB f0, f1;
++        if constexpr (bits == 3 && cb == 1)
++        {
++            const uint32_t lo = __builtin_amdgcn_alignbyte(w[0], w[1], shift3 >> 3);
++            const uint32_t hi = w[0] >> shift3;
++            decode_3inst_8<cb>(__builtin_amdgcn_alignbit(hi, lo, 21), __builtin_amdgcn_alignbit(hi, lo, 18),
++                               lo >> 15, lo >> 12, lo >> 9, lo >> 6, lo >> 3, lo, f0[0], f0[1], f1[0], f1[1]);
++        }
++        else
++        {
++            int c = 0;
++            dq_dispatch<bits, cb>(Exl3WordSeq { w, &c }, toff, f0, f1);
++        }
++        x0 = __builtin_bit_cast(uint32_t, f0[0]); x1 = __builtin_bit_cast(uint32_t, f0[1]);
++        y0 = __builtin_bit_cast(uint32_t, f1[0]); y1 = __builtin_bit_cast(uint32_t, f1[1]);
++    };
+     auto tile = [&](const uint32_t* w, const exl3_mrw_u4 a, exl3_mrw_f8& ac)
+     {
+-        int c = 0;
+-        FragB f0, f1;
+-        if constexpr (bits == 3)
+-        {
+-            // eight 16-bit windows 3 bits apart: after one 64-bit shift six of them lie in the low word (dq8 shifts twice)
+-            const uint64_t v = ((((uint64_t) w[0]) << 32) | w[1]) >> shift3;
+-            const uint32_t lo = (uint32_t) v, hi = (uint32_t) (v >> 32);
+-            decode_3inst_8<cb>(__builtin_amdgcn_alignbit(hi, lo, 21) & 0xffff, __builtin_amdgcn_alignbit(hi, lo, 18) & 0xffff,
+-                               __builtin_amdgcn_ubfe(lo, 15, 16), __builtin_amdgcn_ubfe(lo, 12, 16),
+-                               __builtin_amdgcn_ubfe(lo, 9, 16), __builtin_amdgcn_ubfe(lo, 6, 16),
+-                               __builtin_amdgcn_ubfe(lo, 3, 16), lo & 0xffff, f0[0], f0[1], f1[0], f1[1]);
+-        }
+-        else dq_dispatch<bits, cb>(Exl3WordSeq { w, &c }, toff, f0, f1);
+-        const uint32_t x0 = __builtin_bit_cast(uint32_t, f0[0]), x1 = __builtin_bit_cast(uint32_t, f0[1]);
+-        const uint32_t y0 = __builtin_bit_cast(uint32_t, f1[0]), y1 = __builtin_bit_cast(uint32_t, f1[1]);
++        uint32_t x0, x1, y0, y1;
++        decode_w(w, x0, x1, y0, y1);
+         const exl3_mrw_u4 b = exl3_mrw_swap(x0, x1, y0, y1);
+         ac = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_mrw_h8, a),
+                                                               __builtin_bit_cast(exl3_mrw_h8, b), ac);
+     };
+     auto run = [&](const Grp& d)
+     {
+-        #pragma unroll
+-        for (int u = 0; u < U; ++u)
++        // patch 0017: pair consecutive tiles (decode0, decode1, swap0, swap1, wmma0, wmma1) to hide inline-asm
++        // decode->swap->wmma dependencies on RDNA4
++        if constexpr ((U * NT) % 2 == 0)
++        {
+             #pragma unroll
+-            for (int t = 0; t < NT; ++t)
+-                tile(d.w + (u * NT + t) * NW, d.a[u], acc[t]);
++            for (int idx = 0; idx < U * NT; idx += 2)
++            {
++                const int u0 = idx / NT, t0 = idx % NT;
++                const int u1 = (idx + 1) / NT, t1 = (idx + 1) % NT;
++                uint32_t x0, x1, y0, y1, p0, p1, q0, q1;
++                decode_w(d.w + idx * NW, x0, x1, y0, y1);
++                decode_w(d.w + (idx + 1) * NW, p0, p1, q0, q1);
++                const exl3_mrw_u4 b0 = exl3_mrw_swap(x0, x1, y0, y1);
++                const exl3_mrw_u4 b1 = exl3_mrw_swap(p0, p1, q0, q1);
++                acc[t0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_mrw_h8, d.a[u0]),
++                                                                           __builtin_bit_cast(exl3_mrw_h8, b0), acc[t0]);
++                acc[t1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_mrw_h8, d.a[u1]),
++                                                                           __builtin_bit_cast(exl3_mrw_h8, b1), acc[t1]);
++            }
++        }
++        else
++        {
++            #pragma unroll
++            for (int u = 0; u < U; ++u)
++                #pragma unroll
++                for (int t = 0; t < NT; ++t)
++                    tile(d.w + (u * NT + t) * NW, d.a[u], acc[t]);
++        }
+     };
+ 
+     int kt = kt0;
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+index dc275ad..860fbe0 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_mgemv_rdna.hip
+@@ -2091,8 +2091,23 @@ void exl3_mgemv_dedup_shared_kernel(const Exl3MoeDedupSharedArgs p)
+ 
+ #define EXL3_SEG_APAD 136   // LDS row stride (halves) of a rotated chunk: 68 dwords, WMMA A reads of 16 rows hit distinct banks
+ 
++// patch 0017: zero-LDS quad_perm DPP swap producing K order {4h..4h+3, 4h+8..4h+11} (matches exl3_seg_kloop's aq)
++__device__ __forceinline__ exl3_wm_u4 exl3_seg_swap(const uint32_t x0, const uint32_t x1, const uint32_t y0, const uint32_t y1)
++{
++    uint32_t b0, b1, b2, b3;
++    asm("v_cndmask_b32_e64_dpp %0, %4, %5, %8 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
++        "v_cndmask_b32_e64_dpp %1, %5, %4, %9 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
++        "v_cndmask_b32_e64_dpp %2, %6, %7, %8 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
++        "v_cndmask_b32_e64_dpp %3, %7, %6, %9 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
++        : "=&v"(b0), "=&v"(b1), "=&v"(b2), "=&v"(b3)
++        : "v"(y0), "v"(x0), "v"(y1), "v"(x1), "s"(0x55555555u), "s"(0xaaaaaaaau));
++    exl3_wm_u4 b;
++    b[0] = b0; b[1] = b1; b[2] = b2; b[3] = b3;
++    return b;
++}
++
+ // One warp's K range [kt0, kt0 + 8 * nch) against column tiles tn0..tn0+NT-1. MODE 0: WMMA (acc[t] is the D fragment
+-// of tile t), MODE 1/2/4: fdot2 over rows 0..MODE-1 (acc[t][2r] column c, acc[t][2r+1] column 8+c, partial over lane
++// of tile t), MODE 1/2: fdot2 over rows 0..MODE-1 (acc[t][2r] column c, acc[t][2r+1] column 8+c, partial over lane
+ // 4c+j's k subset). rotate(ci) writes chunk ci of the range, all cnt rows, to sa (row r at sa + r * EXL3_SEG_APAD).
+ template <int bits, int NT, int MODE, typename Rot>
+ __device__ __forceinline__ void exl3_seg_kloop
+@@ -2121,11 +2136,9 @@ __device__ __forceinline__ void exl3_seg_kloop
+ 
+     const int h = lane >> 4;
+     const int n = lane & 15;
+-    const bool hi = n >= 8;
+-    const int src0 = 4 * (n & 7) + 2 * h;
+-    const int addr_a = (hi ? src0 + 1 : src0) * 4;
+-    const int addr_b = (hi ? src0 : src0 + 1) * 4;
+-    const bool even = (lane & 1) == 0;
++    const int toff = (MODE == 0)
++        ? (((((lane >> 1) & 7) << 2) | (h << 1) | (lane & 1)) << 3)
++        : (lane << 3);
+     const half* arow = sa + (cnt > n ? n : 0) * EXL3_SEG_APAD + 4 * h;
+     const half* frow = sa + 2 * (lane & 3);
+ 
+@@ -2139,12 +2152,12 @@ __device__ __forceinline__ void exl3_seg_kloop
+             Exl3BufWords b { rsrc, ((uint32_t) (ktb + q / NT) * (uint32_t) n_tiles + (uint32_t) (tn0 + q % NT)) * tile_bytes };
+             int c = 0;
+             FragB f0, f1;
+-            dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, lane << 3, f0, f1);
++            dq_dispatch<bits, cb>(Exl3WordRec { b, dst + u * NW, &c }, toff, f0, f1);
+         }
+     };
+ 
+     exl3_wm_u4 aq = {};
+-    half2 fa[4][2];
++    half2 fa[2][2];
+     const int nit = nch * IPC;
+     load(kt0, 0, ra);
+     for (int it = 0; it < nit; ++it)
+@@ -2163,64 +2176,94 @@ __device__ __forceinline__ void exl3_seg_kloop
+             uint32_t* nxt = (i & 1) ? ra : rb;
+             if (i + 1 < GPI) load(ktb, i + 1, nxt);
+             else if (it + 1 < nit) load(ktb + IK, 0, nxt);
+-            #pragma unroll
+-            for (int u = 0; u < G; ++u)
++            if constexpr (MODE == 0 && G % 2 == 0)
+             {
+-                const int q = i * G + u;
+-                const int t = q % NT;
+-                if (t == 0)
++                #pragma unroll
++                for (int u = 0; u < G; u += 2)
+                 {
+-                    const int ko = ((IK * it + q / NT) & 7) * 16;
+-                    if constexpr (MODE == 0)
++                    const int q0 = i * G + u, t0 = q0 % NT;
++                    const int q1 = q0 + 1,    t1 = q1 % NT;
++                    if (t0 == 0)
+                     {
++                        const int ko = ((IK * it + q0 / NT) & 7) * 16;
+                         const uint2 alo = *reinterpret_cast<const uint2*>(arow + ko);
+                         const uint2 ahi = *reinterpret_cast<const uint2*>(arow + ko + 8);
+                         aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
+                     }
++                    const exl3_wm_u4 aq0 = aq;
++                    if (t1 == 0)
++                    {
++                        const int ko = ((IK * it + q1 / NT) & 7) * 16;
++                        const uint2 alo = *reinterpret_cast<const uint2*>(arow + ko);
++                        const uint2 ahi = *reinterpret_cast<const uint2*>(arow + ko + 8);
++                        aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
++                    }
++                    int c0 = 0, c1 = 0;
++                    FragB f0a, f1a, f0b, f1b;
++                    dq_dispatch<bits, cb>(Exl3WordSeq { cur + u * NW, &c0 }, toff, f0a, f1a);
++                    dq_dispatch<bits, cb>(Exl3WordSeq { cur + (u + 1) * NW, &c1 }, toff, f0b, f1b);
++                    const exl3_wm_u4 bq0 = exl3_seg_swap(__builtin_bit_cast(uint32_t, f0a[0]), __builtin_bit_cast(uint32_t, f0a[1]),
++                                                         __builtin_bit_cast(uint32_t, f1a[0]), __builtin_bit_cast(uint32_t, f1a[1]));
++                    const exl3_wm_u4 bq1 = exl3_seg_swap(__builtin_bit_cast(uint32_t, f0b[0]), __builtin_bit_cast(uint32_t, f0b[1]),
++                                                         __builtin_bit_cast(uint32_t, f1b[0]), __builtin_bit_cast(uint32_t, f1b[1]));
++                    acc[t0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq0),
++                                                                               __builtin_bit_cast(exl3_wm_h8, bq0), acc[t0]);
++                    acc[t1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
++                                                                               __builtin_bit_cast(exl3_wm_h8, bq1), acc[t1]);
++                }
++            }
++            else
++            {
++                #pragma unroll
++                for (int u = 0; u < G; ++u)
++                {
++                    const int q = i * G + u;
++                    const int t = q % NT;
++                    if (t == 0)
++                    {
++                        const int ko = ((IK * it + q / NT) & 7) * 16;
++                        if constexpr (MODE == 0)
++                        {
++                            const uint2 alo = *reinterpret_cast<const uint2*>(arow + ko);
++                            const uint2 ahi = *reinterpret_cast<const uint2*>(arow + ko + 8);
++                            aq[0] = alo.x; aq[1] = alo.y; aq[2] = ahi.x; aq[3] = ahi.y;
++                        }
++                        else
++                        {
++                            #pragma unroll
++                            for (int r = 0; r < MODE; ++r)
++                            {
++                                const half2* a2 = reinterpret_cast<const half2*>(frow + r * EXL3_SEG_APAD + ko);
++                                fa[r][0] = a2[0];
++                                fa[r][1] = a2[4];
++                            }
++                        }
++                    }
++                    int c = 0;
++                    FragB f0, f1;
++                    dq_dispatch<bits, cb>(Exl3WordSeq { cur + u * NW, &c }, toff, f0, f1);
++                    if constexpr (MODE == 0)
++                    {
++                        const exl3_wm_u4 bq = exl3_seg_swap(__builtin_bit_cast(uint32_t, f0[0]), __builtin_bit_cast(uint32_t, f0[1]),
++                                                            __builtin_bit_cast(uint32_t, f1[0]), __builtin_bit_cast(uint32_t, f1[1]));
++                        acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
++                                                                                  __builtin_bit_cast(exl3_wm_h8, bq), acc[t]);
++                    }
+                     else
+                     {
+                         #pragma unroll
+                         for (int r = 0; r < MODE; ++r)
+                         {
+-                            const half2* a2 = reinterpret_cast<const half2*>(frow + r * EXL3_SEG_APAD + ko);
+-                            fa[r][0] = a2[0];
+-                            fa[r][1] = a2[4];
++                            float x = acc[t][2 * r], z = acc[t][2 * r + 1];
++                            x = __builtin_amdgcn_fdot2(fa[r][0], f0[0], x, false);
++                            x = __builtin_amdgcn_fdot2(fa[r][1], f0[1], x, false);
++                            z = __builtin_amdgcn_fdot2(fa[r][0], f1[0], z, false);
++                            z = __builtin_amdgcn_fdot2(fa[r][1], f1[1], z, false);
++                            acc[t][2 * r] = x;
++                            acc[t][2 * r + 1] = z;
+                         }
+                     }
+                 }
+-                int c = 0;
+-                FragB f0, f1;
+-                dq_dispatch<bits, cb>(Exl3WordSeq { cur + u * NW, &c }, lane << 3, f0, f1);
+-                if constexpr (MODE == 0)
+-                {
+-                    const int f00 = __builtin_bit_cast(int, f0[0]), f01 = __builtin_bit_cast(int, f0[1]);
+-                    const int f10 = __builtin_bit_cast(int, f1[0]), f11 = __builtin_bit_cast(int, f1[1]);
+-                    const int va0 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f00 : f10);
+-                    const int vb0 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f10 : f00);
+-                    const int va1 = __builtin_amdgcn_ds_bpermute(addr_a, even ? f01 : f11);
+-                    const int vb1 = __builtin_amdgcn_ds_bpermute(addr_b, even ? f11 : f01);
+-                    exl3_wm_u4 bq;
+-                    bq[0] = (uint32_t) (hi ? vb0 : va0);
+-                    bq[1] = (uint32_t) (hi ? va0 : vb0);
+-                    bq[2] = (uint32_t) (hi ? vb1 : va1);
+-                    bq[3] = (uint32_t) (hi ? va1 : vb1);
+-                    acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(exl3_wm_h8, aq),
+-                                                                              __builtin_bit_cast(exl3_wm_h8, bq), acc[t]);
+-                }
+-                else
+-                {
+-                    #pragma unroll
+-                    for (int r = 0; r < MODE; ++r)
+-                    {
+-                        float x = acc[t][2 * r], z = acc[t][2 * r + 1];
+-                        x = __builtin_amdgcn_fdot2(fa[r][0], f0[0], x, false);
+-                        x = __builtin_amdgcn_fdot2(fa[r][1], f0[1], x, false);
+-                        z = __builtin_amdgcn_fdot2(fa[r][0], f1[0], z, false);
+-                        z = __builtin_amdgcn_fdot2(fa[r][1], f1[1], z, false);
+-                        acc[t][2 * r] = x;
+-                        acc[t][2 * r + 1] = z;
+-                    }
+-                }
+             }
+         }
+     }
+@@ -2358,25 +2401,24 @@ void exl3_moe_seg_kernel(const Exl3MoeDedupSharedArgs p)
+     if (is_shared)
+     {
+         if (cnt <= 2)      exl3_seg_kloop<bits_s, NT, 2>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+-        else if (cnt <= 4) exl3_seg_kloop<bits_s, NT, 4>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+         else               exl3_seg_kloop<bits_s, NT, 0>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+     }
+     else
+     {
+         if (cnt == 1)      exl3_seg_kloop<bits_r, NT, 1>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+         else if (cnt == 2) exl3_seg_kloop<bits_r, NT, 2>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+-        else if (cnt <= 4) exl3_seg_kloop<bits_r, NT, 4>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+         else               exl3_seg_kloop<bits_r, NT, 0>(B, n_tiles, tn0, kt0, nch, sa, cnt, lane, rot, acc);
+     }
+ 
+     // Partials to red[ks][r][128] (overlaps the A chunks: every warp is past its last A read first)
+     __syncthreads();
+-    if (cnt > 4)
++    if (cnt > 2)
+     {
+-        // WMMA D: lane (h, n) slot i is row i + 8h, column n of tile t
++        // WMMA D: lane (h, n) holds WMMA column n = matrix column (n >> 1) + 8 * (n & 1), element i is row 8h + i
+         const int h = lane >> 4;
+         const int n = lane & 15;
+-        float* dst = red + ((size_t) ks * p.T + 8 * h) * 128 + nh * NT * 16 + n;
++        const int col = (n >> 1) + 8 * (n & 1);
++        float* dst = red + ((size_t) ks * p.T + 8 * h) * 128 + nh * NT * 16 + col;
+         #pragma unroll
+         for (int i = 0; i < 8; ++i)
+             if (i + 8 * h < cnt)
+@@ -2389,7 +2431,7 @@ void exl3_moe_seg_kernel(const Exl3MoeDedupSharedArgs p)
+     {
+         // fdot2: sum the 4 k subsets of lanes 4c..4c+3; lane 4c then holds columns c and 8 + c
+         #pragma unroll
+-        for (int r = 0; r < 4; ++r)
++        for (int r = 0; r < 2; ++r)
+             if (r < cnt)
+             {
+                 float* dst = red + ((size_t) ks * p.T + r) * 128 + nh * NT * 16 + (lane >> 2);

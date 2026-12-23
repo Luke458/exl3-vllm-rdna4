@@ -1563,6 +1563,11 @@ class MuseGlimmerMLP(nn.Module):
 
     def _forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
+        if muse_fuse.enabled(gate_up) and gate_up.is_contiguous():
+            from . import ops
+
+            if ops.mrw_fused_ok(self.down_proj, gate_up.shape[0]):
+                return ops.mrw_silu_mul(gate_up, self.down_proj)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
@@ -1690,11 +1695,29 @@ class MuseGlimmerAttention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        if muse_fuse.enabled(q) and positions.ndim == 1:  # exl3rocm: one kernel for everything in the else branch
+        qkv_src = qkvg if gate is not None else qkv
+        if muse_fuse.enabled(qkv_src) and positions.ndim == 1 and muse_fuse.can_fuse_kv(self.attn):
+            from vllm.model_executor.layers.attention.attention import unified_attention_with_output
+
+            q = muse_fuse.qk_norm_rope_cache(
+                qkv_src, self.num_heads, self.num_kv_heads, self.head_dim,
+                self.scale_query_by, self.qk_norm.variance_epsilon, self.rotary_emb,
+                positions, self.attn.layer_name,
+            )
+            attn_output = torch.empty((q.shape[0], self.q_size), dtype=q.dtype, device=q.device)
+            unified_attention_with_output(
+                q.view(-1, self.num_heads, self.head_dim),
+                None,
+                None,
+                attn_output.view(-1, self.num_heads, self.head_dim),
+                self.attn.layer_name,
+            )
+        elif muse_fuse.enabled(q) and positions.ndim == 1:  # exl3rocm: one kernel for everything in the else branch
             q, k = muse_fuse.qk_norm_rope(
-                qkvg if gate is not None else qkv, self.num_heads, self.num_kv_heads, self.head_dim,
+                qkv_src, self.num_heads, self.num_kv_heads, self.head_dim,
                 self.scale_query_by, self.qk_norm.variance_epsilon, self.rotary_emb, positions
             )
+            attn_output = self.attn(q, k, v)
         else:
             # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
             q = q.reshape(-1, self.head_dim)
@@ -1706,13 +1729,16 @@ class MuseGlimmerAttention(nn.Module):
 
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
-
-        attn_output = self.attn(q, k, v)
+            attn_output = self.attn(q, k, v)
 
         # Gate reads the layer input hidden states (not the attn output).
         if gate is None:
             gate, _ = self.output_gate_proj(hidden_states)
-        if muse_fuse.enabled(gate) and muse_fuse.enabled(attn_output):
+        if muse_fuse.enabled(gate) and muse_fuse.enabled(attn_output) and attn_output.is_contiguous():
+            from . import ops
+
+            if ops.mrw_fused_ok(self.o_proj, attn_output.shape[0]):
+                return ops.mrw_gate_mul(gate, attn_output, self.o_proj)
             attn_output = muse_fuse.gate_mul(gate, attn_output)
         else:
             attn_output = torch.sigmoid(gate) * attn_output

@@ -10,8 +10,8 @@
 #   vision-dflash-256k   256k     int4 + host RAM offload         N=7      up to 4, ~1 MP each
 #   vision-dflash-128k   128k     int4 + host RAM offload         N=7      up to 4, ~1 MP each (~320 MiB less VRAM)
 #
-# Speed: 42 tok/s plain; with the drafter 104 tok/s on mixed prompts (needs kernel patch 0016), 64 on prose; prefill 1.6k tok/s.
-# VRAM of the server itself: vision-dflash-256k peaks at 14,290 MiB, so keep the desktop under ~1.3 GiB.
+# Speed: 43 tok/s plain; with the drafter 122 tok/s on serve_bench (29.0 ms/step, 114-122 tok/s on 16-prompt panel, needs kernel patch 0017), 84 on prose; prefill 1.6k tok/s.
+# VRAM of the server itself: vision-dflash-256k peaks at 14,199 MiB (12k prefill; 13,898 MiB decode), so keep the desktop under ~1.4 GiB.
 # NLL over 32k tokens: fp16 1.633, fp8 1.636, int4 1.637. Offload brings a conversation that left the GPU cache back
 # from RAM instead of prefilling it again (12k tokens: 0.3 s instead of 7.4 s); the active conversation stays in VRAM.
 #

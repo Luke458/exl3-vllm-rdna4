@@ -5,8 +5,8 @@ A dense 30B model with image input, served from a 3.0 bpw EXL3 quant on a 16 GB 
 
 ## Quickstart
 
-Clone and build first ([main README](../../README.md#quickstart)). If you built before kernel patch `0016`, rebuild: the
-drafter profiles are tuned for it.
+Clone and build first ([main README](../../README.md#quickstart)). If you built before kernel patch `0017`, rebuild: the
+drafter profiles and fused MLP/attention paths are tuned for it.
 
 ```bash
 # 1. Download the checkpoint (14 GB)
@@ -33,7 +33,7 @@ The model name in the API is `muse-glimmer-30b`. Reasoning, tool calls and `imag
 | `dflash-128k` | 128k | fp8 | yes | - | 13,721 MiB |
 | `dflash-256k` | 256k | int4 + RAM offload | yes | - | 14,074 MiB |
 | `vision-256k` | 256k | int4 + RAM offload | - | yes | |
-| **`vision-dflash-256k`** (default) | 256k | int4 + RAM offload | yes | yes | 14,290 MiB |
+| **`vision-dflash-256k`** (default) | 256k | int4 + RAM offload | yes | yes | 14,199 MiB (12k prefill) / 13,898 MiB (decode) |
 | `vision-dflash-128k` | 128k | int4 + RAM offload | yes | yes | ~320 MiB below the 256k one |
 
 Peaks are the server process's own memory in test runs (2026-12-22); blank means not measured this way. With
@@ -42,16 +42,19 @@ Extra arguments go to `vllm serve`; `SPEC_N` sets the draft length and `KV_OFFLO
 
 ## Speed
 
-Measured 2026-12-22 on an RX 9070 XT through the server (`vllm_plugin/tools/serve_bench.py`: four greedy prompts, 256 tokens,
-median of 3), with kernel patches up to `0016`:
+Measured 2026-12-23 on an RX 9070 XT through the server (`vllm_plugin/tools/serve_bench.py`: four greedy prompts, 256 tokens,
+median of 3), with kernel patches up to `0017` plus fused MRW activations (`EXL3_MRW_FUSE=1`) and fused SWA KV cache writes
+(`EXL3_MUSE_KV_FUSE=1`):
 
 | Profile | Average | Code | Math | Prose | SQL | Step | Tokens/step |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`vision-dflash-256k`** | **104.4 tok/s** | 116.8 | 134.6 | 63.5 | 102.8 | 31.2 ms | 3.12 |
-| `vision-256k` (no drafter) | 42.3 tok/s | 42.3 | 42.3 | 42.3 | 42.3 | | 1 |
+| **`vision-dflash-256k`** | **122.3 tok/s** | 115.8 | 191.4 | 83.7 | 98.4 | **29.05 ms** | 3.33 |
+| `vision-256k` (no drafter) | **43.1 tok/s** | 43.2 | 43.1 | 43.1 | 43.1 | | 1 |
 
-Over 16 other prompts (200 tokens each) the drafter profile averages 88 tok/s. Draft lengths from 6 to 15 are within about 2%
-of each other there, so `SPEC_N=7` stays the default.
+Over a 16-prompt diverse greedy panel (200 tokens each), `vision-dflash-256k` runs at **28.96 ms/step** (**121.7 tok/s** mean,
+**114.1 tok/s** aggregate, 3.44 tokens/step), **-2.04 ms/step (-6.6%) / +7.0% aggregate tok/s** faster than patch `0016`
+(30.93–31.07 ms/step, 106.4–106.9 tok/s aggregate, 3.45 tokens/step) at the same VRAM (13,898 MiB). Draft lengths from 6 to
+15 are within about 2% of each other, so `SPEC_N=7` stays the default.
 
 **What limits it:** during decode the GPU is always busy and draws 329 W of its 330 W limit, which holds the clock at 2.8 GHz
 instead of 3.3. Three quarters of a step is the 3-bit weight decoding. More speed needs fewer instructions per weight, a

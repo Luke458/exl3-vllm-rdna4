@@ -23,7 +23,7 @@ Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6all
 | path | what |
 |---|---|
 | `exl3rocm/plugin.py` | `exl3` quantization config, per-checkpoint-tensor ("group") linear method, fp8 / host embedding methods, EXL3 FusedMoE method, vLLM patches |
-| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`, `EXL3_RECON_SLICE_N=8192`, `EXL3_TORCH_HGEMM=1`) |
+| `exl3rocm/ops.py` | opaque torch custom ops over the compiled kernel extension (incl. `EXL3_MRF_MAX=16`, `EXL3_MRF_HETERO=1`, `EXL3_GEMV_GROUPS=1`, `EXL3_MRW=1`, `EXL3_MRW_FUSE=1`, `EXL3_RECON_SLICE_N=8192`, `EXL3_TORCH_HGEMM=1`) |
 | `exl3rocm/moe_ops.py` | routed-expert compute for EXL3 MoE layers (graph-safe GEMV + deduplicated multi-token `exl3_mgemv_dedup` + single-block `moe_route_dedup`, batched reconstruct for prefill with `EXL3_TORCH_HGEMM=1` + `EXL3_MOE_SHARE_WBUF=1`) |
 | `exl3rocm/moe_decode.py`, `exl3rocm/csrc/moe_router/moe_router.hip` | whole-block Qwen4 MoE fast path (`EXL3_MOE_DECODE=1`, `EXL3_MOE_DEFER_COMBINE=1`): native gfx1201 HIP WMMA fused router + wave-parallel softmax/top-8/dedup (`EXL3_MOE_ROUTER_FUSE=1`), `0009` 1-token shared+routed fusion (`EXL3_MOE_SHARED_FUSED=1`), and `0008`/`0013` `T=2..16` fused shared+dedup-routed MoE (`EXL3_MOE_DEDUP_SHARED=1`) |
 | `exl3rocm/w8a16_linear.py` | single-kernel Triton WMMA + completion-counter Split-K W8A16 group-128 INT8 linear and `M=1..3` `w8a16_rows_kernel` (`EXL3_W8A16_ROWS=1`) |
@@ -40,7 +40,7 @@ Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6all
 | `exl3rocm/octave.py` | Octave KV exact-window tables sized by `max_num_seqs` (elided under HiSparse via `EXL3_HISPARSE_DROP_WTAB=1`) |
 | `exl3rocm/vision_cpu.py` | `EXL3_VISION_CPU=1`: the Qwen3-VL vision tower on the CPU in fp32 (the `vision-64k` / `vision-128k` profiles) |
 | `exl3rocm/dflash.py` | DFlash2 drafter support for Qwen4 (target taps, shared EXL3 head, fp16 residual scaling, host codebooks, W4A16-g64 INT4 `EXL3_DFLASH_INT4=1` + `EXL3_DFLASH_INT4_KEEP_FC=1` / W8A16-g128 INT8 `EXL3_DFLASH_INT8=1`, 1-launch 5-layer context KV + per-layer query QK-norm/RoPE/KV-write fusion `EXL3_DFLASH_KV_FUSE=1`, SWA hybrid page fit `EXL3_DFLASH_SWA_PAGE_FIT=1` `#70677`, ctx-limit guard `#71874`, draft-vocab `compute_candidates` `EXL3_DFLASH_DRAFT_VOCAB=1`, zero-clone taps `EXL3_DFLASH_ZERO_CLONE=1`) |
-| `exl3rocm/muse_fuse.py` | Muse Glimmer decode: post-norm + add + pre-norm, q/k norm + RoPE, and the output gate as one Triton kernel each (`EXL3_MUSE_FUSE=1`); q, k, v and gate projections share one launch (`EXL3_MUSE_FUSE_GATE=1`) |
+| `exl3rocm/muse_fuse.py` | Muse Glimmer decode: post-norm + add + pre-norm, q/k norm + RoPE (plus direct paged K/V cache write on SWA layers via `EXL3_MUSE_KV_FUSE=1`), and the output gate as one Triton kernel each (`EXL3_MUSE_FUSE=1`); q, k, v and gate projections share one launch (`EXL3_MUSE_FUSE_GATE=1`) |
 | `tools/serve_bench.py` | decode benchmark against a running server: four fixed prompts, ms/step and tokens/step from `/metrics` |
 | `exl3rocm/vision_stream.py` | `EXL3_VISION_STREAM=1`: the vision tower on the GPU with its weights constructed and loaded directly in pinned host memory (`EXL3_VISION_STREAM_HOST_INIT=1`), streamed in block by block per image |
 | `exl3rocm/hisparse_qsa.py` | Qwen4 QSA main K/V in pinned host RAM through vLLM's HiSparse on the AMD/Octave path (the `*-host` profiles, with MTP-1..3 or DFlash2); slim `128`-row per-layer + shared `2048`-row prefill exact ring (`EXL3_HISPARSE_SLIM_RING=1`), shared prefill staging, chunked resident gather, allocator trim, exact-ring reset on request admission (prefix caching); env: `EXL3_HISPARSE_EXACT=0`, `EXL3_HISPARSE_SLIM_RING=0`, `EXL3_HISPARSE_TRIM_MIB`, `EXL3_HISPARSE_PERSISTENT_STAGING=0`, `EXL3_HISPARSE_MEMLOG=N` |
@@ -60,7 +60,7 @@ Status: experimental. The launcher defaults to the Unbound checkpoint (`Luke6all
 | `tools/check_hisparse_resolver.py` | GPU parity & microbenchmark: L2-scratch HiSparse resolver vs stock LDS and CPU reference (MTP-2, MTP-3, DFlash2 `N=5`/`N=7`) |
 | `tools/longctx_bench.py`, `tools/concurrency_bench.py` | long-prompt prefill/decode, concurrent streams |
 | `tools/calib_kv_means.py` | recompute `kv_means.pt` (written for the 0.28 image: adapt its model path) |
-| `patches/exl3-fork/` | kernel patches `0001`–`0015` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE, fused MoE prefill) |
+| `patches/exl3-fork/` | kernel patches `0001`–`0017` on the pinned fork (decode GEMV, multi-row verify GEMV, graph-safe fused Hadamards, lane-0 reduction fix, RDNA4 issue-rate pipelining, streaming hetero MRF + fused shared/dedup multi-token MoE, 1-token shared MoE, mixed-width grouped GEMV, rotation-overlap prefetch, slim serving VRAM build, segment multi-token MoE, fused MoE prefill, WMMA multi-row GEMV, 1–8 bpw RDNA4 dequant trim + adaptive/paired/fused MRW + DPP MoE WMMA) |
 | `tests/sweep_op.py` | fault-isolation sweep of the op over every checkpoint shape |
 | `tests/offline_probe.py` | offline load + greedy generation, options as JSON |
 
@@ -262,6 +262,12 @@ from 3 rows on; `EXL3_MRW=0` restores the fused GEMV, `EXL3_MRW_MIN` moves the t
 
 Patch 0016 (`0016-gemv-mrw-3bit-trim.patch`) removes instructions from the 3-bit decode of that kernel. It runs at the card's
 power limit, so this is what makes it faster: -2.6% on one layer, 31.3 -> 30.8 ms per Muse step. Same results.
+
+Patch 0017 (`0017-rdna-dq-mrw-moe-opt.patch`) optimizes all three hot RDNA4 decode paths:
+- `exl3_dq_rdna.hip.h`: drops dead `& 0xffff` masks and `ubfe` under `EXL3_MCG_ASM` (1–8 bpw), replaces 64-bit shifts with full-rate `v_alignbyte` + VOP2 shifts at 3 and 6 bpw, zero-shift 8 bpw, 1-shift 5 bpw, and `dq2x4` via `decode_3inst_8` at 7 bpw (replacing quarter-rate `v_mul_lo_u32` on Qwen4's 40 shared experts and MTP head).
+- `exl3_gemv_mrw_rdna.hip{.h}`: pairs consecutive tiles in `exl3_mrw_dot` (hiding inline-asm decode→swap→WMMA dependencies), adds shape-adaptive `(W, CT, NT)` dispatch (`(4,2,2)` for wide 576–4095 tiles, `(8,1,1)` for narrow `<576` tiles, `(4,1,1)` for `lm_head`), and adds fused `exl3_gemv_mrw_silu_mul` / `exl3_gemv_mrw_gate_mul` (`EXL3_MRW_FUSE=1`, absorbing `SiluAndMul` + `gate_mul` into `had_in` on Muse Glimmer's 52 layers).
+- `exl3_mgemv_rdna.hip`: replaces 4× `ds_bpermute` + 8 selects in `exl3_moe_seg_kernel`'s WMMA path with 4× zero-LDS `v_cndmask_b32_e64_dpp` + 2-tile pairing and lowers the WMMA threshold from `cnt >= 5` to `cnt >= 3` (dropping `MODE=4`, `256 -> 230` VGPRs, -12..17% on Qwen4 MoE).
+Combined with `EXL3_MUSE_KV_FUSE=1` (`muse_fuse.qk_norm_rope_cache`, -39 `reshape_and_cache_flash` launches/step), Muse Glimmer `vision-dflash-256k` drops `31.0 -> 28.96 ms/step` (**+7.0%** on a 16-prompt panel, `122.3 tok/s` `serve_bench.py`, plain `42.4 -> 43.1 tok/s`), Qwen4 `vision-dflash2-n6-256k-host` drops `12.72 -> 12.26 ms/step` (**+3.8%** on the 16-prompt panel), and `vision-mtp3-256k-host` drops `12.55 -> 12.05 ms/step` (**+5.2%**), all at equal or lower VRAM.
 
 `EXL3_RECON_MAX_ELEMS` (33226752) caps the buffer that prefill rebuilds fp16 weights in (63 MiB; Muse's `down_proj` needed
 253 MiB). Qwen4's slices are below the cap.

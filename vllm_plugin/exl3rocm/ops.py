@@ -81,6 +81,22 @@ def _has_mrf(E):
 # Rows agree with the m=1 GEMV to fp16 rounding, not bitwise. EXL3_MRW=0 restores the fused GEMV.
 MRW_MIN = int(os.environ.get("EXL3_MRW_MIN", "3"))
 _MRW_ON = os.environ.get("EXL3_MRW", "1") != "0"
+_MRW_FUSE_ON = os.environ.get("EXL3_MRW_FUSE", "1") != "0"
+_mrw_scratch: dict = {}
+
+
+def _get_mrw_scratch(device, numel: int) -> torch.Tensor:
+    """Reuse one persistent rotated-input scratch tensor per device (grown outside CUDA graph capture)."""
+    dev = torch.device(device)
+    buf = _mrw_scratch.get(dev)
+    if buf is None or buf.numel() < numel:
+        if torch.cuda.is_current_stream_capturing():
+            return torch.empty(numel, dtype=torch.float16, device=dev)
+        # Round up to at least 256 KiB (131072 halves) so early small layers don't reallocate repeatedly
+        alloc = max(numel, 131072)
+        buf = torch.empty(alloc, dtype=torch.float16, device=dev)
+        _mrw_scratch[dev] = buf
+    return buf[:numel]
 
 
 def _mrw(E, x2, trellis, y, suh, svh, K, mcg, mul1):
@@ -88,8 +104,82 @@ def _mrw(E, x2, trellis, y, suh, svh, K, mcg, mul1):
     M, k = x2.shape
     if not (_MRW_ON and MRW_MIN <= M <= 16 and mcg and hasattr(E, "exl3_gemv_mrw")):
         return False
-    scratch = torch.empty(E.exl3_gemv_mrw_scratch(M, k, len(trellis)), dtype=torch.float16, device=x2.device)
+    scratch = _get_mrw_scratch(x2.device, E.exl3_gemv_mrw_scratch(M, k, len(trellis)))
     return E.exl3_gemv_mrw(x2, trellis, y, suh, svh, K, mcg, mul1, reserve_mr_counters(x2.device), scratch)
+
+
+def mrw_fused_ok(layer, m: int) -> bool:
+    """Whether a single-group unpadded EXL3 linear can take patch 0017's fused silu_mul / gate_mul MRW path."""
+    if not (_MRW_ON and _MRW_FUSE_ON and MRW_MIN <= m <= 16):
+        return False
+    ok = layer.__dict__.get("_exl3_mrw_fused_ok")
+    if ok is None:
+        E = ext()
+        n = getattr(layer, "exl3_n", None)
+        ok = layer.__dict__["_exl3_mrw_fused_ok"] = bool(
+            n and len(n) == 1 and n[0] % 128 == 0
+            and getattr(layer, "exl3_out_n", None) is None
+            and getattr(layer, "bias", None) is None
+            and getattr(layer, "exl3_is_mcg", False) and not getattr(layer, "exl3_is_mul1", False)
+            and layer.exl3_trellis_0.shape[0] * 16 % 128 == 0
+            and hasattr(E, "exl3_gemv_mrw_silu_mul") and hasattr(E, "exl3_gemv_mrw_gate_mul")
+        )
+    return ok
+
+
+@torch.library.custom_op("exl3rocm::mrw_silu_mul", mutates_args=())
+def _mrw_silu_mul_op(gate_up: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor, svh: torch.Tensor,
+                     K: int, mcg: bool, mul1: bool) -> torch.Tensor:
+    E = ext()
+    M, k2 = gate_up.shape
+    k = k2 // 2
+    n = svh.shape[0]
+    y = torch.empty((M, n), dtype=torch.float16, device=gate_up.device)
+    scratch = _get_mrw_scratch(gate_up.device, E.exl3_gemv_mrw_scratch(M, k, 1))
+    ok = E.exl3_gemv_mrw_silu_mul(gate_up, trellis, y, suh, svh, K, mcg, mul1,
+                                  reserve_mr_counters(gate_up.device), scratch)
+    assert ok, "exl3rocm: exl3_gemv_mrw_silu_mul declined a supported shape"
+    return y
+
+
+@_mrw_silu_mul_op.register_fake
+def _(gate_up, trellis, suh, svh, K, mcg, mul1):
+    return gate_up.new_empty((gate_up.shape[0], svh.shape[0]), dtype=torch.float16)
+
+
+@torch.library.custom_op("exl3rocm::mrw_gate_mul", mutates_args=())
+def _mrw_gate_mul_op(gate: torch.Tensor, x: torch.Tensor, trellis: torch.Tensor, suh: torch.Tensor,
+                     svh: torch.Tensor, K: int, mcg: bool, mul1: bool) -> torch.Tensor:
+    E = ext()
+    M, k = x.shape
+    n = svh.shape[0]
+    y = torch.empty((M, n), dtype=torch.float16, device=x.device)
+    scratch = _get_mrw_scratch(x.device, E.exl3_gemv_mrw_scratch(M, k, 1))
+    ok = E.exl3_gemv_mrw_gate_mul(gate, x, trellis, y, suh, svh, K, mcg, mul1,
+                                  reserve_mr_counters(x.device), scratch)
+    assert ok, "exl3rocm: exl3_gemv_mrw_gate_mul declined a supported shape"
+    return y
+
+
+@_mrw_gate_mul_op.register_fake
+def _(gate, x, trellis, suh, svh, K, mcg, mul1):
+    return x.new_empty((x.shape[0], svh.shape[0]), dtype=torch.float16)
+
+
+def mrw_silu_mul(gate_up: torch.Tensor, down_layer) -> torch.Tensor:
+    """Fused silu(gate) * up + Hadamard rotation + down_proj WMMA GEMV (patch 0017)."""
+    return torch.ops.exl3rocm.mrw_silu_mul(
+        gate_up, down_layer.exl3_trellis_0, down_layer.exl3_suh_0, down_layer.exl3_svh_0,
+        down_layer.exl3_K[0], down_layer.exl3_is_mcg, down_layer.exl3_is_mul1,
+    )
+
+
+def mrw_gate_mul(gate: torch.Tensor, attn_out: torch.Tensor, o_layer) -> torch.Tensor:
+    """Fused sigmoid(gate) * attn_out + Hadamard rotation + o_proj WMMA GEMV (patch 0017)."""
+    return torch.ops.exl3rocm.mrw_gate_mul(
+        gate, attn_out, o_layer.exl3_trellis_0, o_layer.exl3_suh_0, o_layer.exl3_svh_0,
+        o_layer.exl3_K[0], o_layer.exl3_is_mcg, o_layer.exl3_is_mul1,
+    )
 
 
 def _has_mrf_hetero(E):

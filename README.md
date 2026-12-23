@@ -11,8 +11,8 @@ drafter. You get an OpenAI-compatible vLLM server with reasoning, tool calls and
 
 | Model | Quant | Decode | Context | Images | VRAM peak* | Start |
 |---|---|---:|---:|:---:|---:|---|
-| [**Qwen4-35B-A3B**](docs/models/qwen4.md) (MoE) | [2.99 bpw](https://huggingface.co/Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB) | 250–300 tok/s | 256k | yes | 14,447 MiB | `./serve-qwen4.sh` |
-| [**Muse Glimmer 1.5 30B**](docs/models/muse-glimmer.md) (dense) | [3.0 bpw](https://huggingface.co/Luke6allo/Muse-Glimmer-1.5-30B-Unbound-EXL3-3bpw) | 104 tok/s | 256k | yes | 14,290 MiB | `./serve-muse.sh` |
+| [**Qwen4-35B-A3B**](docs/models/qwen4.md) (MoE) | [2.99 bpw](https://huggingface.co/Luke6allo/Qwen4-35B-A3B-Unbound-EXL3-16GB) | 229–295 tok/s *(12.0–12.4 ms/step)* | 256k | yes | 14,449 MiB | `./serve-qwen4.sh` |
+| [**Muse Glimmer 1.5 30B**](docs/models/muse-glimmer.md) (dense) | [3.0 bpw](https://huggingface.co/Luke6allo/Muse-Glimmer-1.5-30B-Unbound-EXL3-3bpw) | 122 tok/s *(29.0 ms/step)* | 256k | yes | 14,199 MiB | `./serve-muse.sh` |
 
 *The server's own memory in short test runs with images and a DFlash2 drafter; long prompts can add to it, and the
 desktop needs the rest of the card. Decode speed is the average of four fixed prompts (code, math, prose, SQL) through the
